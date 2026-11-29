@@ -187,7 +187,7 @@ magpie 的 agent 插件跑在 magpie 自己进程内的 `moejs` 里——没有 
 
 ## 已验证
 
-macOS 26（arm64）、FutureOS 2.1.2（`com.futureos.desktop`，Developer ID：Future Gene
+macOS 27.0.1（arm64）、FutureOS 2.1.2（`com.futureos.desktop`，Developer ID：Future Gene
 Technology (hangzhou) Co., Ltd）、magpie 0.1.5085、Node 26.12.0：
 
 - FutureOS 此前从未配置过：没有 `models.json`、没有 `settings.json`、没有 `auth.json`

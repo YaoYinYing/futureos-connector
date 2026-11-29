@@ -205,7 +205,7 @@ a config without the key meant anyway.
 
 ## Verified
 
-macOS 26 (arm64), FutureOS 2.1.2 (`com.futureos.desktop`, Developer ID: Future Gene
+macOS 27.0.1 (arm64), FutureOS 2.1.2 (`com.futureos.desktop`, Developer ID: Future Gene
 Technology (hangzhou) Co., Ltd), magpie 0.1.5085, Node 26.12.0:
 
 - FutureOS had never been configured: no `models.json`, no `settings.json`, no
