@@ -43,6 +43,7 @@ for arg in "$@"; do
   case $arg in
     --list | --dry-run | --no-models | --force) PIN_FLAGS="$PIN_FLAGS $arg" ;;
     --uninstall) PIN_FLAGS="$PIN_FLAGS $arg"; UNINSTALL=yes ;;
+    --reset) PIN_FLAGS="$PIN_FLAGS $arg" ;;
     --gateway | --key | --provider | --dir) PIN_FLAGS="$PIN_FLAGS $arg"; want_value=yes ;;
     --link) LINK=yes ;;
     -h | --help)

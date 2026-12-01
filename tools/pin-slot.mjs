@@ -7,6 +7,9 @@
 //   node tools/pin-slot.mjs --dry-run    say what it would change, write nothing
 //   node tools/pin-slot.mjs --force      write even if FutureOS is running
 //   node tools/pin-slot.mjs --uninstall  remove everything, restore FutureOS
+//   node tools/pin-slot.mjs --reset      put the provider back to its inert
+//                                        (disconnected) state, so the next
+//                                        connect/disconnect is a clean pair
 //
 // Why this exists: a magpie agent plugin runs in moejs, with no fs, no network and
 // no way to run a command, so it can neither find FutureOS's files nor learn
@@ -62,6 +65,7 @@ const LIST = flag("list");
 const DRY = flag("dry-run");
 const FORCE = flag("force");
 const UNINSTALL = flag("uninstall");
+const RESET = flag("reset");
 const PROVIDER = value("provider") || "magpie";
 const GATEWAY = (value("gateway") || process.env.MAGPIE_GATEWAY || DEFAULT_GATEWAY).replace(/\/+$/, "");
 const KEY = value("key") || process.env.MAGPIE_AGENT_KEY || `magpie-${AGENT_ID}`;
@@ -249,6 +253,47 @@ function restoreIfSame(file, value, snapEntry, existed) {
   }
   if (!DRY) writeFileSync(file, snapEntry.raw);
   return true;
+}
+
+// ---------------------------------------------------------------- --reset
+
+// A provider left connected without a magpie stash (an install from before the
+// plugin owned models.json, or a hand-edited file) cannot be disconnected: there is
+// nothing for magpie to put back. --reset restores the inert state, so the next
+// connect records it and the next disconnect returns to it.
+if (RESET) {
+  const running = await agentAnswers();
+  if (running === true && !FORCE && !DRY) {
+    fail(`FutureOS is running (it answers on ${SOCKET}). Quit it first: its Agent rewrites models.json.`);
+    process.exit(1);
+  }
+  const { value: models, existed, raw } = readJson(MODELS, {});
+  const next = models && typeof models === "object" ? models : {};
+  if (!next.providers || typeof next.providers !== "object") next.providers = {};
+  const existing = next.providers[PROVIDER] || {};
+  next.providers[PROVIDER] = {
+    ...existing,
+    name: existing.name || PROVIDER,
+    api: existing.api || "openai-completions",
+    baseUrl: INERT,
+    models: [],
+  };
+  const wasConnected = existing.baseUrl === GATEWAY || (existing.models?.length ?? 0) > 0;
+  const res = writeJson(MODELS, next, existed, raw);
+  say(
+    res.changed
+      ? `→ models.json: provider "${PROVIDER}" reset to inert${wasConnected ? " (was connected)" : ""}${res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""}`
+      : `→ models.json: provider "${PROVIDER}" already inert`,
+  );
+  const { value: settings2, existed: sExisted, raw: sRaw } = readJson(SETTINGS, {});
+  if (sExisted && typeof settings2?.defaultModel === "string" && settings2.defaultModel.startsWith(`${PROVIDER}/`)) {
+    delete settings2.defaultModel;
+    writeJson(SETTINGS, settings2, sExisted, sRaw);
+    say("→ settings.json: defaultModel pointing at magpie cleared");
+  }
+  say("");
+  say(DRY ? "Dry run: nothing was written." : "Now connect in magpie (Agents → FutureOS → pick a model), then open FutureOS.");
+  process.exit(failed ? 1 : 0);
 }
 
 // ---------------------------------------------------------------- --uninstall
