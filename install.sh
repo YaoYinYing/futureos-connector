@@ -137,7 +137,8 @@ fi
 if [ "$UNINSTALL" = yes ]; then
   # nothing to install: the plugin is already here (or not), and its own copy knows
   # where FutureOS's files are, which a fresh clone may not
-  for dir in "$CFG/plugins/node_modules/$NAME" "$(dirname "$0")"; do
+  # the local copy first: the installed one may predate --uninstall
+  for dir in "$(dirname "$0")" "$CFG/plugins/node_modules/$NAME"; do
     if [ -f "$dir/tools/pin-slot.mjs" ]; then
       node "$dir/tools/pin-slot.mjs" $PIN_FLAGS || die "uninstall failed (see above)"
       "$MAGPIE" plugin rm "$NAME" </dev/null >/dev/null 2>&1 || true

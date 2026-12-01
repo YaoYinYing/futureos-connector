@@ -138,17 +138,33 @@ lingering as a dead provider.
 and magpie removes it again when you disconnect. Everything magpie writes is
 remembered key by key and put back on `magpie futureos default`.
 
-## Then, in the app
+## The flow
 
-**magpie → Agents → the FutureOS row → pick a model.** FutureOS reads
-`defaultModel` when a session starts, so send the next message or open a new
-session.
+1. **Install, one command** — `install.sh` (below). It adds the plugin, writes
+   magpie's provider into FutureOS and remembers what FutureOS looked like before.
+2. **magpie → Agents → the FutureOS row → pick a model or a routing group.**
+   magpie's own catalogue is what the row lists, so `group/…` and `auto/…` groups
+   are there alongside single models.
+3. **Start FutureOS and just use it.** The model you picked is `defaultModel`.
+4. **Switch inside FutureOS** — its own model picker lists every magpie model,
+   each name prefixed with the channel it arrives through (`west-lake-ts: Qwen`,
+   `auto: DeepSeek V4.1 Flash 1017`). Picking one takes effect on the next
+   message; no restart, and magpie's row follows along because both read the same
+   key.
+5. **Quit FutureOS, then put it back** — with FutureOS closed:
 
-Undo:
+   ```sh
+   sh install.sh --uninstall      # or: .\install.ps1 -Uninstall
+   ```
 
-```sh
-magpie futureos default
-```
+   That removes the plugin, this connector's provider and key, and puts
+   `settings.json`, `models.json` and `auth.json` back exactly as the installer
+   found them — deleted, if FutureOS had none (a factory-default install).
+
+   `magpie futureos default` alone also works to stop FutureOS pointing at magpie
+   (it restores `defaultModel`), but it cannot remove the provider: magpie's
+   disconnect only puts back keys inside the one file a plugin names, and the
+   provider lives in `models.json`. Use `--uninstall` for the full restore.
 
 ## If you must do it by hand
 
@@ -238,6 +254,13 @@ a config without the key meant anyway.
   protocol magpie's gateway serves for `/v1/chat/completions`.
 - **FutureOS's own picker still offers everything else.** This plugin does not
   hide or remove other providers; it adds one and points the default model at it.
+- **Disconnecting in magpie is not the same as uninstalling.** magpie's disconnect
+  restores the keys it wrote — `defaultModel` among them — but the provider sits in
+  `models.json`, which a plugin cannot write (it names one file). `install.sh
+  --uninstall` is the one command that removes everything and restores the files.
+- **The picker is a snapshot of magpie's catalogue.** Switching inside FutureOS
+  works instantly for the models that are listed; a model magpie adds later needs
+  one re-run of the installer (FutureOS quit) to appear.
 - **One agent, one provider id.** The connector owns the provider id `magpie`. If
   you already had a provider by that name pointing elsewhere, it refuses unless you
   pass `--force`.
@@ -266,6 +289,23 @@ Technology (hangzhou) Co., Ltd), magpie 0.1.5085, Node 26.12.0:
   against a copy taken before connecting: identical); the stray `magpieModel` key
   is gone.
 - Without the pin, the plugin refuses to load and `magpie ls` has no FutureOS row.
+
+Then the five-step flow, end to end on a factory-default FutureOS (macOS 27.0.1,
+FutureOS 2.1.2, magpie 0.1.5085), with `~/.future/agent` holding none of
+`settings.json` / `models.json` / `auth.json`:
+
+- `curl …/install.sh | sh` → plugin added, provider `magpie` created with 57
+  models, snapshot taken recording that all three files were absent.
+- `magpie futureos group/levin-power` → `defaultModel` = `magpie/group/levin-power`.
+- A run used it: `"req":"group/levin-power"`, `"served":"deepseek-flash"`,
+  `"agent":"futureos"`.
+- **Switching with the Agent left running** (the same key FutureOS's picker
+  writes): to `magpie/auto/Qwen` → next run `"served":"Qwen"`; to
+  `magpie/west-lake-ts/Qwen` → next run `"req":"west-lake-ts/Qwen"`, no restart.
+- `magpie futureos default` → `settings.json` back to `{"defaultModel": ""}`.
+- `sh install.sh --uninstall` → all three files deleted (factory), plugin removed,
+  `magpie ls` shows no FutureOS row. A sandbox run with a user's own provider
+  present restored all three files **byte for byte** instead.
 
 Naming the channels took three attempts, each decided by measurement (magpie
 0.1.5085): a per-channel provider (`magpie-west-lake-ts`) worked end to end —
