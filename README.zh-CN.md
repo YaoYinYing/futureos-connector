@@ -73,56 +73,39 @@ FutureOS 把这件事拆在三个文件里，而 magpie 只写一个，所以另
 
 | 文件 | 写入内容 | 之后由谁写 |
 | --- | --- | --- |
-| `~/.future/agent/models.json` | **一个 provider** `magpie`：`api: openai-completions`、`baseUrl: http://127.0.0.1:3425/v1`，以及 magpie 的模型目录作为模型列表（每个名字前缀是它的渠道） | FutureOS 的 Agent——要重新同步就再跑一次安装脚本 |
+| `~/.future/agent/models.json` | **一个 provider** `magpie`，处于**惰性**状态：`baseUrl` 为 `http://127.0.0.1:9/v1`、`models: []`。连接时写入网关与模型目录，断开时还原成这两个值 | magpie（通过插件） |
 | `~/.future/agent/auth.json` | `magpie: { type: "api_key", key: "magpie-futureos" }` | 安装脚本 |
-| `~/.future/agent/settings.json` | `defaultModel`，以及 pin 进 `slot.js` 的路径 | magpie，在你选模型时 |
+| `~/.future/agent/settings.json` | 通常为空；只有在 FutureOS 自己内部换模型时，才会有它写的 `defaultModel` | FutureOS |
 
 每次写入都会在旁边留一份 `*.bak-<时间戳>`，值本来就对时不会写。文件是合并而不是替换：
 你原有的 provider、key 和设置都保持原样。
 
 ## 模型是怎么被选中的
 
-FutureOS 用一个字符串表示默认模型：`defaultModel`，拼法是 `"<provider>/<模型 id>"`。
-而 magpie 会把它选中的**裸模型 id** 写到插件声明的那个路径上。正因为两种拼法不同，这个插件
-会写两个键：
+两个键，都在 magpie 拥有的那个文件里：
 
-| `settings.json` 里的键 | 值 | 谁读它 |
-| --- | --- | --- |
-| `defaultModel` | `magpie/group/levin-power` | FutureOS，在会话开始时 |
-| `magpieModel` | `group/levin-power` | magpie 的 Agents 行（显示、以及读回当前模型） |
+| 状态 | `baseUrl` | `models` | FutureOS 的表现 |
+| --- | --- | --- | --- |
+| 已安装（未连接） | `http://127.0.0.1:9/v1` | `[]` | 没有 magpie 模型，任何请求都不经过 magpie |
+| 已连接 | `http://127.0.0.1:3425/v1` | magpie 的模型目录，你选的排第一 | 用你选的那个 |
 
-## 只加一个 provider，以及模型列表为什么必须存在
+`models[0]` 就是 magpie 接入的那个模型——FutureOS 在没有默认模型时使用 provider 的第一个
+模型，所以 magpie 的 Agents 行里选的东西不需要再去写第二个文件就生效。你选择的渠道体现在
+名字里（`west-lake-ts: Qwen`）；而在 FutureOS 内部换模型，是它自己写 `defaultModel`
+（`magpie/west-lake-ts/Qwen`），立即生效。
 
-连接器只往 FutureOS 里加**一个** provider——`magpie`，指向网关——绝不把 magpie 的渠道
-变成一个个 provider。渠道是会变的；一旦作为「结构」写进别的应用的配置，每次变动都要做迁移。
+## 只加一个 provider，以及模型列表为什么在它里面
 
-模型**列表**是另一回事，这是 FutureOS 的约束，不是这里的选择。在 FutureOS 2.1.2 上实测：
+连接器只往 FutureOS 里加**一个** provider——`magpie`——绝不把 magpie 的渠道变成一个个
+provider：渠道会变，作为「结构」写进别的应用，每次变动都要迁移。
 
-- FutureOS 不会把未声明的模型 id 透传给网关。把 `defaultModel` 指向 provider 里没有的 id，
-  调用会回退到该 provider 的第一个模型，然后失败（`"req":"sentinel"`、`"served":null`）。
-- provider 的模型列表是**Agent 启动时**读取的。Agent 运行期间直接改磁盘上的 `models.json`，
-  不重启就不生效。
+这个 provider 同时承载 magpie 的模型目录，因为 FutureOS 不会把未声明的模型 id 透传给网关
+（FutureOS 2.1.2 实测：会回退到 provider 的第一个模型并失败）。这份列表正是让用户能在
+**FutureOS 内部**切换模型的东西，而且它由插件在**连接时**写入，不是安装器——所以断开时
+它会一起消失。
 
-所以列表必须写下来，而且不可能是实时视图。它是**派生数据**，不是结构：一个 provider、
-magpie 的原样 id、渠道放在每个模型的**名字**里：
-
-| id（magpie 实际路由的） | 名字（选择器里显示的） |
-| --- | --- |
-| `auto/Qwen` | `auto: Qwen` |
-| `west-lake-ts/Qwen` | `west-lake-ts: Qwen` |
-| `ollivander/Qwen` | `ollivander: Qwen` |
-| `west-lake-local-tunnel/Qwen` | `west-lake-local-tunnel: Qwen` |
-
-渠道放在**最前面**，因为 FutureOS 会截断长名字（`DeepSeek V4.1 Flash 1…`）——放后缀的话，
-被截掉的正好是渠道。也不能用 `·`：FutureOS 会直接拒绝这种名字
-（`failed to save …: provider model name is invalid or too long`，中文同理）。
-
-magpie 目录变化时重跑一次脚本刷新列表即可；FutureOS 里别的东西都不动，magpie 下线的模型
-会从选择器里消失，而不是留下一个死 provider。
-
-`magpieModel` 不是 FutureOS 的设置；FutureOS 会原样保留不认识的键，而你在
-`magpie futureos default` 断开时，magpie 会把它删掉。magpie 写过的每个键都会被记住，
-断开时逐个还原。
+插件做得到这件事的原因：magpie 会记住并还原它在「插件指定的那一个文件」里写过的每个键。
+地址和列表都在 `models.json` 里，于是一次断开就同时撤销两者。
 
 ## 使用流程
 
@@ -134,20 +117,22 @@ magpie 目录变化时重跑一次脚本刷新列表即可；FutureOS 里别的�
 4. **在 FutureOS 里换模型** —— 它自己的选择器会列出 magpie 的全部模型，每个名字前面是该模型
    来自的渠道（`west-lake-ts: Qwen`、`auto: DeepSeek V4.1 Flash 1017`）。选中后下一条消息
    就生效，**不用重启**；magpie 那一行也会跟着变，因为两边读的是同一个键。
-5. **退出 FutureOS 后还原** —— 在 FutureOS 关闭的前提下：
+5. **退出 FutureOS，然后在 magpie 里断开** —— magpie → Agents → FutureOS 那一行 → 断开。
+   provider 回到惰性状态：没有模型、`baseUrl` 指向无人应答的地址，于是 FutureOS 启动时
+   和安装前一模一样（`future-agent: no model configured yet`），也不会再经过 magpie。
+   实测：断开前 57 个模型，断开后 0 个，之后再跑一次完全没有产生 magpie 用量。
+
+   如果你要连 provider 条目和 key 也一并清掉（出厂级还原）：
 
    ```sh
    sh install.sh --uninstall      # Windows: .\install.ps1 -Uninstall
    ```
 
-   它会移除插件、本连接器的 provider 与 key，并把 `settings.json`、`models.json`、
-   `auth.json` 恢复成安装前的原样——如果 FutureOS 本来没有这些文件，就删掉（即出厂状态）。
+   它会删掉 provider、key，并把 `models.json`、`settings.json`、`auth.json` 恢复成安装前
+   原样——如果本来没有这些文件，就删掉。
 
-   **只跑 `magpie futureos default` 不够** —— 实测：它确实把 `defaultModel` 还原成 `""`，
-   而且即使 FutureOS 正在运行，这个值也不会被它改写；但之后再跑一次，请求仍然走了 magpie
-   （`"req":"group/levin-power"`），因为 provider 和它的 57 个模型还在 `models.json` 里，
-   FutureOS 会回退到其中一个 magpie 模型。magpie 的断开只能还原「插件指定的那一个文件」里的
-   键，provider 在另一个文件里。要完整还原请用 `--uninstall`。
+   断开唯一无法撤销的：如果你曾在 FutureOS 内部换过模型，它自己的 `defaultModel` 仍写着某个
+   magpie 模型。provider 惰性化之后没有人能解析它，`--uninstall` 会把它清掉。
 
 ## 手动安装
 
@@ -209,10 +194,9 @@ magpie 的 agent 插件跑在 magpie 自己进程内的 `moejs` 里——没有 
 
 ## 局限
 
-- **模型列表是快照。** magpie 的模型目录在安装时被复制进 FutureOS，因为 FutureOS 不会透传
-  未声明的 id，而且只在 Agent 启动时读一次 provider 的列表。magpie 之后新增的模型和渠道
-  都不在里面，除非你重跑一次安装脚本（先退出 FutureOS）。Agents 行仍然能选到它们，
-  只是 FutureOS 找不到。
+- **模型列表是连接时取的快照。** magpie 的目录在连接时被复制进 FutureOS，因为 FutureOS 不会
+  透传未声明的 id，而且只在 Agent 启动时读一次 provider 的列表。magpie 之后新增的模型需要
+  重跑一次 `install.sh`（先退出 FutureOS）**再重新连接一次**，插件才会把新列表发给 FutureOS。
 - **渠道写在模型名里。** 那是 FutureOS 除 id 之外唯一为单个模型显示的文字，而 `·` 和中文会被
   拒绝，所以写成 `west-lake-ts: Qwen` 而不是 `Qwen · west-lake-ts`。
 - **`magpieModel` 是一个多余的键。** FutureOS 会忽略不认识的设置键，magpie 断开时也会删掉
@@ -228,10 +212,8 @@ magpie 的 agent 插件跑在 magpie 自己进程内的 `moejs` 里——没有 
   为 `/v1/chat/completions` 提供的协议。
 - **FutureOS 自己的选择器里还能看到别的 provider。** 这个插件不隐藏也不删除其它 provider，
   它只是加了一个，并把默认模型指向它。
-- **在 magpie 里断开 ≠ 卸载。** magpie 的断开只还原它写过的键（包括 `defaultModel`），
-  这部分是可靠的（未观察到 FutureOS 侧改写它）。但它删不掉 `models.json` 里的 provider，
-  所以 FutureOS 仍会列出 magpie 的模型，并回退到其中一个（实测：`defaultModel` 为空时
-  `"req":"group/levin-power"`）。要彻底移除并还原文件，用 `install.sh --uninstall`。
+- **断开后会留下一个空的 provider 条目。** FutureOS 的 Providers 页里仍能看到 `magpie`，
+  但 `models: []`、地址惰性——不路由、不提供任何模型；要移除条目用 `--uninstall`。
 - **选择器里的模型是 magpie 目录的快照。** 已列出的模型在 FutureOS 内切换立即生效；
   magpie 之后新增的模型，需要重跑一次安装器（先退出 FutureOS）才会出现。
 - **一个 agent，一个 provider id。** 连接器占用 provider id `magpie`。如果你已经有一个
@@ -261,19 +243,20 @@ Technology (hangzhou) Co., Ltd）、magpie 0.1.5085、Node 26.12.0：
 - 不 pin 时，插件拒绝加载，`magpie ls` 没有 FutureOS 行。
 
 之后在**出厂状态**的 FutureOS 上把五步全跑了一遍（macOS 27.0.1、FutureOS 2.1.2、
-magpie 0.1.5085，`~/.future/agent` 里 `settings.json` / `models.json` / `auth.json`
-三个文件都不存在）：
+magpie 0.1.5085，`~/.future/agent` 里三个文件都不存在）：
 
-- `curl …/install.sh | sh` → 插件装上、provider `magpie` 建好（57 个模型）、快照记录下
-  三个文件原本都不存在。
-- `magpie futureos group/levin-power` → `defaultModel` = `magpie/group/levin-power`。
-- 跑一次：`"req":"group/levin-power"`、`"served":"deepseek-flash"`、`"agent":"futureos"`。
-- **Agent 不重启的情况下切换**（写的就是 FutureOS 选择器写的那个键）：改成
-  `magpie/auto/Qwen` → 下一次 `"served":"Qwen"`；再改成 `magpie/west-lake-ts/Qwen` →
-  下一次 `"req":"west-lake-ts/Qwen"`，全程没有重启。
-- `magpie futureos default` → `settings.json` 回到 `{"defaultModel": ""}`。
-- `sh install.sh --uninstall` → 三个文件被删除（出厂态）、插件移除、`magpie ls` 里没有
-  FutureOS 行。另外在沙箱里带着用户自有 provider 测过：三个文件都**逐字节**还原。
+- `install.sh` → 插件装上、provider `magpie` 以**惰性**状态建立
+  （`baseUrl: http://127.0.0.1:9/v1`、`models: []`）、目录 pin 进插件、快照记录三文件原本不存在。
+- `magpie futureos group/levin-power` → provider 变成
+  `baseUrl: http://127.0.0.1:3425/v1`、57 个模型，`group/levin-power` 排第一。
+- 启动后 FutureOS 看到 57 个 magpie 模型，跑一次用的是接入时选的模型：
+  `"req":"group/levin-power"`、`"served":"deepseek-flash"`、`"agent":"futureos"`。
+- **在 FutureOS 内部切换**（`future config set defaultModel magpie/west-lake-ts/Qwen`，
+  即它选择器写的那个键）→ 下一次 `"req":"west-lake-ts/Qwen"`，没有重启。
+- **断开**（FutureOS 已关闭）→ `models.json` 回到连接前的惰性
+  `baseUrl`/`models: []`；FutureOS 看到 **0** 个 magpie 模型；之后再跑一次**没有**产生新的
+  `"agent":"futureos"` 用量；Agent 日志是 `no model configured yet`，也就是全新安装的表现。
+- 在此之上再 `--uninstall` → provider、key 与原本不存在的文件全部清掉。
 
 把渠道区分开这件事试了三次，每次都是由实测决定的（magpie 0.1.5085）：按渠道拆 provider
 （`magpie-west-lake-ts`）端到端是通的——`defaultModel: "magpie-west-lake-ts/west-lake-ts/Qwen"`，

@@ -1,33 +1,29 @@
 #!/usr/bin/env node
-// Set up magpie's provider inside FutureOS, and pin the one setting magpie may
-// write. Run by install.sh / install.ps1, or by hand once.
+// Set up magpie's provider inside FutureOS and pin the file magpie may write.
+// Run by install.sh / install.ps1, or by hand once.
 //
-//   node tools/pin-slot.mjs              set up + sync magpie's model catalogue + pin
+//   node tools/pin-slot.mjs              set up + sync magpie's catalogue + pin
 //   node tools/pin-slot.mjs --list       show what is set up now, change nothing
 //   node tools/pin-slot.mjs --dry-run    say what it would change, write nothing
-//   node tools/pin-slot.mjs --no-models  keep the provider's model list as it is
 //   node tools/pin-slot.mjs --force      write even if FutureOS is running
+//   node tools/pin-slot.mjs --uninstall  remove everything, restore FutureOS
 //
-// Why this exists: a magpie agent plugin runs in moejs, with no fs, no
-// process.env and no way to run a command, so it can neither read FutureOS's
-// files nor create a provider. FutureOS also splits the job over three files —
-// models.json (the provider), auth.json (its key) and settings.json (which model
-// is the default) — while magpie writes exactly one. This script does the two
-// parts a plugin cannot and pins the third:
+// Why this exists: a magpie agent plugin runs in moejs, with no fs, no network and
+// no way to run a command, so it can neither find FutureOS's files nor learn
+// magpie's model list. This script does those parts once:
 //
-//   settings.json  the path magpie writes, and `defaultModel` must exist there
-//                  before magpie first touches it: magpie restores what a key
-//                  held before, and a key that was absent comes back as a value
-//                  rather than being removed. Measured on magpie 0.1.5085.
-//   models.json    one provider, `magpie`, whose models are magpie's own, so
-//                  `defaultModel: "magpie/<id>"` resolves for any model the
-//                  Agents row can pick.
-//   auth.json      the API key for that provider id. It is the key, not the
-//                  client string, that makes magpie's usage page say
-//                  "FutureOS".
+//   models.json   one provider, `magpie`, in its inert state — a baseUrl that
+//                 reaches nothing and an empty model list. Connecting writes the
+//                 gateway and the catalogue into it; disconnecting puts these
+//                 values back, so FutureOS stops using magpie entirely.
+//   auth.json     the API key for that provider. It is the key, not the client
+//                 string, that makes magpie's usage page say "FutureOS".
+//   slot.js       where models.json is, and the catalogue the plugin hands
+//                 FutureOS on connect (a plugin has no network to fetch it).
 //
-// Everything is idempotent: files are written only when a value really changes,
-// and each write leaves a .bak-<timestamp> copy beside the original.
+// The catalogue is a snapshot: re-run this to refresh it, then reconnect in magpie
+// so FutureOS receives the new list. Everything is idempotent, and each write
+// leaves a .bak-<timestamp> copy beside the original.
 
 import { readFileSync, writeFileSync, existsSync, copyFileSync, rmSync } from "node:fs";
 import { connect } from "node:net";
@@ -40,6 +36,9 @@ const SLOT_FILE = join(HERE, "..", "slot.js");
 
 const AGENT_ID = "futureos";
 const DEFAULT_GATEWAY = "http://127.0.0.1:3425/v1";
+// An address nothing listens on: the installed state of the provider. FutureOS
+// keeps the entry but cannot reach anything through it, and lists no models.
+const INERT = "http://127.0.0.1:9/v1";
 
 const argv = process.argv.slice(2);
 const flag = (name) => argv.includes(`--${name}`);
@@ -62,7 +61,7 @@ if (flag("help") || flag("h")) {
 const LIST = flag("list");
 const DRY = flag("dry-run");
 const FORCE = flag("force");
-const NO_MODELS = flag("no-models");
+const UNINSTALL = flag("uninstall");
 const PROVIDER = value("provider") || "magpie";
 const GATEWAY = (value("gateway") || process.env.MAGPIE_GATEWAY || DEFAULT_GATEWAY).replace(/\/+$/, "");
 const KEY = value("key") || process.env.MAGPIE_AGENT_KEY || `magpie-${AGENT_ID}`;
@@ -78,18 +77,16 @@ const fail = (s) => {
 // ---------------------------------------------------------------- where FutureOS is
 
 function futureHome() {
-  const explicit = value("dir");
-  if (explicit) return explicit;
-  if (process.env.FUTURE_HOME) return process.env.FUTURE_HOME;
-  return join(homedir(), ".future");
+  return value("dir") || process.env.FUTURE_HOME || join(homedir(), ".future");
 }
 
 const HOME_DIR = futureHome();
 const AGENT_DIR = join(HOME_DIR, "agent");
-const SETTINGS = value("config") || join(AGENT_DIR, "settings.json");
-const MODELS = join(AGENT_DIR, "models.json");
+const MODELS = value("config") || join(AGENT_DIR, "models.json");
+const SETTINGS = join(AGENT_DIR, "settings.json");
 const AUTH = join(AGENT_DIR, "auth.json");
 const SOCKET = join(HOME_DIR, "run", "agent.sock");
+const SNAPSHOT = join(AGENT_DIR, ".magpie-connector-original.json");
 
 // fold /Users/you and C:\Users\you to ~ so the pinned path survives a rename of
 // the home folder, and stays readable in the repo
@@ -122,27 +119,21 @@ function backup(file) {
   return copy;
 }
 
-// write only when the serialised value differs; keep the 2-space style FutureOS
-// itself writes, and everything this script does not understand
 function writeJson(file, value, existedBefore, rawBefore) {
   const next = JSON.stringify(value, null, 2) + "\n";
-  if (existedBefore && rawBefore === next) return { changed: false };
-  if (existedBefore && rawBefore !== undefined && sameJson(rawBefore, next)) return { changed: false };
-  if (DRY) return { changed: true, wouldWrite: true };
+  if (existedBefore && rawBefore !== undefined) {
+    try {
+      if (JSON.stringify(JSON.parse(rawBefore)) === JSON.stringify(value) && rawBefore === next) return { changed: false };
+      if (JSON.stringify(JSON.parse(rawBefore)) === JSON.stringify(value)) return { changed: false };
+    } catch {}
+  }
+  if (DRY) return { changed: true };
   const saved = existsSync(file) ? backup(file) : null;
   writeFileSync(file, next);
   return { changed: true, backup: saved };
 }
 
-function sameJson(a, b) {
-  try {
-    return JSON.stringify(JSON.parse(a)) === JSON.stringify(JSON.parse(b));
-  } catch {
-    return false;
-  }
-}
-
-// ---------------------------------------------------------------- is FutureOS running?
+// ---------------------------------------------------------------- is FutureOS up?
 
 function agentAnswers(timeoutMs = 700) {
   if (platform() === "win32") return null; // named pipes, not a unix socket
@@ -173,88 +164,69 @@ async function fetchCatalogue() {
     const body = await res.json();
     const list = Array.isArray(body?.data) ? body.data : null;
     if (!list) return { error: `${url} did not return a model list` };
-    return { models: list.map(toProviderModel).filter(Boolean) };
+    return { models: list.map(toCatalogueEntry).filter((m) => m.id) };
   } catch (err) {
     return { error: `${url}: ${err.message}` };
   }
 }
 
-// magpie's /v1/models -> the model list of ONE provider.
-//
-// FutureOS keeps a provider's model list in models.json and reads it when its
-// Agent starts (measured: a rewrite on disk while the Agent runs is ignored until
-// it restarts), and it will not pass an undeclared id through to the gateway
-// (measured: it falls back to the provider's first model and the call fails). So
-// the catalogue has to be written down somewhere — that part is FutureOS's
-// design, not a choice of this connector.
-//
-// What is a choice: the connector keeps exactly ONE provider, `magpie`, and never
-// turns magpie's channels into providers of their own. Channels come and go, and
-// baking them into another app's configuration as structural state means every
-// change needs a migration. Instead each model's NAME carries its channel
-// ("west-lake-ts: Qwen"), which is derived data, refreshed by re-running this
-// script. The channel goes first because FutureOS truncates long names in its
-// picker ("DeepSeek V4.1 Flash 1…") and a suffix would be the part cut off.
-function channelOf(id) {
-  const cut = id.indexOf("/");
-  return cut > 0 ? id.slice(0, cut) : "";
-}
-
-// model names must be printable ASCII: "·" and Chinese are refused with
-// "provider model name is invalid or too long" (measured on FutureOS 2.1.2)
-function cleanName(m, id) {
-  const raw = String(m?.display_name || m?.magpie_label || id);
-  const ascii = raw.replace(/[^\x20-\x7e]/g, " ").replace(/\s+/g, " ").trim();
-  const name = ascii || id.slice(id.indexOf("/") + 1) || id;
-  const channel = channelOf(id);
-  const full = channel ? `${channel}: ${name}` : name;
-  return full.length > 60 ? full.slice(0, 60).trim() : full;
-}
-
-// magpie's /v1/models -> one entry in FutureOS's provider. Prices are left out on
+// What the plugin needs to build one provider model. Prices are left out on
 // purpose: magpie quotes them per token in a currency FutureOS asks for per 1M
 // tokens, and guessing the currency would mislabel every request.
-function toProviderModel(m) {
-  const id = String(m?.id ?? "");
-  if (!id) return null;
+function toCatalogueEntry(m) {
   const input = Array.isArray(m?.modalities?.input) ? m.modalities.input : ["text"];
   return {
-    id,
-    name: cleanName(m, id),
-    modalities: input.includes("image") ? ["text", "image"] : ["text"],
-    contextWindow: Number(m?.context_window || m?.context_length || 0) || 128000,
-    maxTokens: Number(m?.max_output_tokens || 0) || 16384,
+    id: String(m?.id ?? ""),
+    name: String(m?.display_name || m?.magpie_label || m?.id || ""),
+    context: Number(m?.context_window || m?.context_length || 0) || 0,
+    output: Number(m?.max_output_tokens || 0) || 0,
+    images: input.includes("image"),
     reasoning: Boolean(m?.reasoning),
   };
 }
 
-// the connector's single provider, holding the whole catalogue
-function buildProviders(models) {
-  return new Map([
-    [
-      PROVIDER,
-      {
-        name: PROVIDER,
-        api: "openai-completions",
-        baseUrl: GATEWAY,
-        models,
-      },
-    ],
-  ]);
+// ---------------------------------------------------------------- --list
+
+if (LIST) {
+  const models = readJson(MODELS, {}).value;
+  const auth = readJson(AUTH, {}).value;
+  const settings = readJson(SETTINGS, {}).value;
+  const provider = models?.providers?.[PROVIDER];
+  const count = Array.isArray(provider?.models) ? provider.models.length : 0;
+  const state = !provider
+    ? "not configured"
+    : provider.baseUrl === GATEWAY && count > 0
+      ? "CONNECTED"
+      : provider.baseUrl === INERT || count === 0
+        ? "inert (nothing routes to magpie)"
+        : `points at ${provider.baseUrl}`;
+  const slot = existsSync(SLOT_FILE) ? readFileSync(SLOT_FILE, "utf8") : "";
+  const pinned = /export const SETTINGS = (null|"[^"]*")/.exec(slot)?.[1] ?? "?";
+  const catalogue = /export const CATALOGUE = \[(.*?)\];/s.exec(slot)?.[1]?.trim() ? "catalogue pinned" : "catalogue empty";
+  const up = await agentAnswers();
+  say(`FutureOS home : ${HOME_DIR}${existsSync(AGENT_DIR) ? "" : "  (no agent folder — has FutureOS run yet?)"}`);
+  say(`models.json   : ${MODELS}${existsSync(MODELS) ? "" : "  (missing)"}`);
+  say(`provider      : ${PROVIDER} — ${state}`);
+  if (provider) {
+    say(`  baseUrl     : ${provider.baseUrl}`);
+    say(`  models      : ${count}${provider.models?.[0] ? `  (first: ${provider.models[0].id})` : ""}`);
+    say(`  key         : ${auth?.[PROVIDER]?.key ? "set" : "NOT SET"}`);
+  }
+  say(`defaultModel  : ${JSON.stringify(settings?.defaultModel ?? null)}`);
+  say(`slot.js       : SETTINGS = ${pinned}, ${catalogue}`);
+  say(`agent running : ${up === true ? "yes" : up === null ? "unknown (Windows)" : "no"}`);
+  process.exit(0);
 }
 
 // ---------------------------------------------------------------- snapshot
 
-// What FutureOS looked like before this connector touched it, so `--uninstall`
-// can put it back exactly: FutureOS's provider list is not something magpie can
-// restore on disconnect (magpie only restores keys in the one file a plugin
-// names), and the provider this connector adds lives in models.json.
-const SNAPSHOT = join(AGENT_DIR, ".magpie-connector-original.json");
-
+// What FutureOS looked like before this connector touched it, so `--uninstall` can
+// put it back exactly: the provider is something magpie can restore on disconnect,
+// but the entry itself (and the key) has to be removed by this script.
 function takeSnapshot() {
-  if (existsSync(SNAPSHOT)) return null; // first install only: never overwrite the original
+  if (existsSync(SNAPSHOT)) return null; // first install only
   const snap = { createdAt: new Date().toISOString(), futureHome: HOME_DIR, files: {} };
-  for (const [name, file] of [["settings", SETTINGS], ["models", MODELS], ["auth", AUTH]]) {
+  for (const [name, file] of [["models", MODELS], ["settings", SETTINGS], ["auth", AUTH]]) {
     snap.files[name] = existsSync(file) ? { existed: true, raw: readFileSync(file, "utf8") } : { existed: false };
   }
   if (DRY) return snap;
@@ -262,8 +234,11 @@ function takeSnapshot() {
   return snap;
 }
 
+function isOurs(id, provider) {
+  return (id === PROVIDER || id.startsWith(`${PROVIDER}-`)) && (!provider?.baseUrl || provider.baseUrl === GATEWAY || provider.baseUrl === INERT);
+}
 
-// after our keys are removed, if the document is what the snapshot held, write the
+// after our keys are removed, if the document equals the snapshot, put the
 // snapshot's own text back so the file keeps its original formatting
 function restoreIfSame(file, value, snapEntry, existed) {
   if (!existed || !snapEntry?.existed) return false;
@@ -276,13 +251,9 @@ function restoreIfSame(file, value, snapEntry, existed) {
   return true;
 }
 
-function isOurs(id, provider) {
-  return (id === PROVIDER || id.startsWith(`${PROVIDER}-`)) && (!provider?.baseUrl || provider.baseUrl === GATEWAY);
-}
-
 // ---------------------------------------------------------------- --uninstall
 
-if (flag("uninstall")) {
+if (UNINSTALL) {
   const snap = existsSync(SNAPSHOT) ? JSON.parse(readFileSync(SNAPSHOT, "utf8")) : null;
   const running = await agentAnswers();
   if (running === true && !FORCE && !DRY) {
@@ -293,8 +264,6 @@ if (flag("uninstall")) {
     process.exit(1);
   }
 
-  // models.json: drop this connector's providers; drop the file if it was not
-  // there before and holds nothing else
   {
     const { value: models, existed, raw } = readJson(MODELS, {});
     const next = models && typeof models === "object" ? models : {};
@@ -314,9 +283,8 @@ if (flag("uninstall")) {
     }
   }
 
-  // auth.json: our keys only
   {
-    const { value: auth, existed } = readJson(AUTH, {});
+    const { value: auth, existed, raw } = readJson(AUTH, {});
     const next = auth && typeof auth === "object" ? auth : {};
     const gone = Object.keys(next).filter((id) => id === PROVIDER || id.startsWith(`${PROVIDER}-`));
     for (const id of gone) delete next[id];
@@ -326,22 +294,19 @@ if (flag("uninstall")) {
       if (!DRY) rmSync(AUTH);
       say("→ auth.json: removed (FutureOS had none before)");
     } else if (existed) {
-      const { raw } = readJson(AUTH, {});
-      if (restoreIfSame(AUTH, next, snap?.files?.auth, existed)) say("→ auth.json: restored byte for byte");
-      else writeJson(AUTH, next, existed, raw);
-      say(gone.length ? `→ auth.json: removed ${gone.join(", ")}` : "→ auth.json: nothing of this connector's");
+      if (gone.length && !restoreIfSame(AUTH, next, snap?.files?.auth, existed)) writeJson(AUTH, next, existed, raw);
+      if (gone.length) say(`→ auth.json: removed ${gone.join(", ")}`);
     }
   }
 
-  // settings.json: the model pointer, back to what it was (or gone)
   {
     const { value: settings, existed, raw } = readJson(SETTINGS, {});
     const next = settings && typeof settings === "object" ? settings : {};
     delete next.magpieModel;
     const current = typeof next.defaultModel === "string" ? next.defaultModel : "";
-    const ours = current === "" || current.startsWith(`${PROVIDER}/`) || /^magpie-[a-z0-9_-]+\//.test(current);
-    const before = snap?.files?.settings;
+    const ours = current === "" || current.startsWith(`${PROVIDER}/`);
     if (ours) {
+      const before = snap?.files?.settings;
       if (before && before.existed) {
         const old = JSON.parse(before.raw);
         if (Object.prototype.hasOwnProperty.call(old, "defaultModel")) next.defaultModel = old.defaultModel;
@@ -359,51 +324,21 @@ if (flag("uninstall")) {
       if (!DRY) rmSync(SETTINGS);
       say("→ settings.json: removed (FutureOS had none before)");
     } else if (existed) {
-      if (restoreIfSame(SETTINGS, next, snap?.files?.settings, existed)) say("→ settings.json: restored byte for byte");
-      else writeJson(SETTINGS, next, existed, raw);
+      if (!restoreIfSame(SETTINGS, next, snap?.files?.settings, existed)) writeJson(SETTINGS, next, existed, raw);
     }
   }
 
-  // slot.js forgets the pin, so a reloaded plugin refuses to load instead of
-  // writing into a provider that is gone
   if (!DRY && existsSync(SLOT_FILE)) {
     const slot = readFileSync(SLOT_FILE, "utf8")
       .replace(/^export const SETTINGS = .*$/m, "export const SETTINGS = null;")
-      .replace(/^export const PROVIDER = .*$/m, 'export const PROVIDER = "magpie";');
+      .replace(/^export const CATALOGUE = \[[\s\S]*?\];/m, "export const CATALOGUE = [];");
     writeFileSync(SLOT_FILE, slot);
     say("→ slot.js: unpinned");
   }
   if (!DRY && existsSync(SNAPSHOT)) rmSync(SNAPSHOT);
   say("");
-  say(DRY ? "Dry run: nothing was written." : "FutureOS is back to its own settings. Remove the plugin from magpie with: magpie plugin rm futureos-connector");
+  say(DRY ? "Dry run: nothing was written." : "FutureOS is back to its own settings. Remove the plugin: magpie plugin rm futureos-connector");
   process.exit(failed ? 1 : 0);
-}
-
-// ---------------------------------------------------------------- --list
-
-if (LIST) {
-  const settings = readJson(SETTINGS, {}).value;
-  const models = readJson(MODELS, {}).value;
-  const auth = readJson(AUTH, {}).value;
-  const providers = models?.providers && typeof models.providers === "object" ? models.providers : {};
-  const ours = Object.entries(providers).filter(([id, p]) => (id === PROVIDER || id.startsWith(`${PROVIDER}-`)) && p?.baseUrl);
-  say(`FutureOS home : ${HOME_DIR}${existsSync(AGENT_DIR) ? "" : "  (no agent folder — has FutureOS run yet?)"}`);
-  say(`settings.json : ${SETTINGS}${existsSync(SETTINGS) ? "" : "  (missing)"}`);
-  say(`defaultModel  : ${JSON.stringify(settings?.defaultModel ?? null)}`);
-  say(`providers     : ${ours.length ? "" : "(none of this connector's yet)"}`);
-  for (const [id, p] of ours) {
-    const keyed = auth?.[id]?.key ? "key set" : "NO KEY";
-    say(`  ${id.padEnd(28)} ${String(p.models?.length ?? 0).padStart(3)} models  ${p.name ?? ""}  (${keyed})`);
-  }
-  for (const [id, p] of ours) {
-    if (!p.baseUrl.startsWith(GATEWAY)) say(`  note: ${id} points at ${p.baseUrl}, not ${GATEWAY}`);
-  }
-  const pinned = existsSync(SLOT_FILE) ? readFileSync(SLOT_FILE, "utf8") : "";
-  const pinnedPath = /export const SETTINGS = (null|"[^"]*")/.exec(pinned)?.[1] ?? "?";
-  say(`slot.js       : SETTINGS = ${pinnedPath}`);
-  const up = await agentAnswers();
-  say(`agent running : ${up === true ? "yes" : up === null ? "unknown (Windows)" : "no"}`);
-  process.exit(0);
 }
 
 // ---------------------------------------------------------------- main
@@ -421,181 +356,83 @@ const running = await agentAnswers();
 if (running === true && !FORCE && !DRY) {
   fail(
     `FutureOS is running (it answers on ${SOCKET}).\n` +
-      `  Its Agent is the only writer of models.json and auth.json, so quit FutureOS and run this again;\n` +
-      `  a provider written underneath a running Agent is lost the next time it saves.\n` +
-      `  Or pass --force if you know it is only the CLI holding the socket.`,
+      `  Quit FutureOS and run this again: it has to write models.json, and its Agent\n` +
+      `  rewrites that file from memory. Or pass --force if you know better.`,
   );
   process.exit(1);
 }
 
-// 0. remember what FutureOS looked like, so --uninstall can restore it
 if (!DRY && takeSnapshot()) say(`→ snapshot: ${SNAPSHOT.split("/").pop()}`);
 
-// 1. magpie's catalogue, as one provider's model list
-let wanted = new Map();
-let syncWarning = null;
+// 1. magpie's catalogue, into slot.js: the plugin has no network of its own, and
+//    it needs the whole list to give FutureOS something to switch between
+let catalogue = [];
 {
-  const { value: models } = readJson(MODELS, {});
-  const existing = models?.providers && typeof models.providers === "object" ? models.providers : {};
-  if (!NO_MODELS) {
-    const got = await fetchCatalogue();
-    if (got.models) {
-      wanted = buildProviders(got.models);
-      const chans = new Set(got.models.map((m) => channelOf(m.id)).filter(Boolean));
-      say(`→ magpie catalogue: ${got.models.length} models from ${chans.size} channels (${GATEWAY}/models)`);
-    } else {
-      syncWarning = got.error;
-    }
-  }
-  if (wanted.size === 0) {
-    // no catalogue: keep whatever providers this connector already made
-    for (const [id, p] of Object.entries(existing)) {
-      if ((id === PROVIDER || id.startsWith(`${PROVIDER}-`)) && p?.baseUrl === GATEWAY) wanted.set(id, p);
-    }
-    if (syncWarning) {
-      warn(
-        `could not read magpie's model list (${syncWarning}).\n` +
-          `  Keeping the ${wanted.size} provider(s) already there. Start magpie and run this again\n` +
-          `  to sync the catalogue, or pass --no-models to skip it silently.`,
-      );
-    }
-  }
-}
-
-// 2. settings.json — the file magpie writes. defaultModel has to exist there
-//    first: magpie restores the previous value of every key it writes, and a key
-//    that was absent before comes back as the value instead of disappearing.
-//    A defaultModel left pointing at a provider that no longer exists is moved
-//    to the provider that now holds that model.
-{
-  const { value: settings, existed, raw } = readJson(SETTINGS, {});
-  const next = settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
-  const had = Object.prototype.hasOwnProperty.call(next, "defaultModel");
-  if (!had) next.defaultModel = "";
-  const current = typeof next.defaultModel === "string" ? next.defaultModel : "";
-  const currentModels = readJson(MODELS, {}).value;
-  const allProviders = new Map([
-    ...Object.entries(currentModels?.providers ?? {}),
-    ...[...wanted.entries()].filter(([id]) => !currentModels?.providers?.[id]),
-  ]);
-  const cut = current.indexOf("/");
-  if (cut > 0) {
-    const provider = current.slice(0, cut);
-    if (!allProviders.has(provider)) {
-      const holder = [...wanted.entries()].filter(([, p]) => p.models.some((m) => m.id === current.slice(cut + 1)));
-      if (holder.length === 1) {
-        next.defaultModel = `${holder[0][0]}/${current.slice(cut + 1)}`;
-        say(`→ settings.json: defaultModel moved to ${next.defaultModel} (the connector keeps one provider now)`);
-      } else if (syncWarning) {
-        // nothing to compare against; leave the value alone
-      } else {
-        warn(`defaultModel is "${current}" but no provider holds that model any more; leaving it. Pick a model in magpie's Agents row.`);
-      }
-    }
-  }
-  const res = writeJson(SETTINGS, next, existed, raw);
-  if (res.changed && !had) {
-    say(`→ settings.json: added defaultModel (so magpie can put it back)${res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""}`);
-  } else if (res.changed) {
-    say(`→ settings.json: updated${res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""}`);
-  } else {
-    say("→ settings.json: up to date");
-  }
-}
-
-// 3. models.json — one provider per channel. Providers this connector wrote
-//    before (same gateway) that are no longer part of the catalogue are removed,
-//    so a channel magpie dropped does not linger in FutureOS's picker.
-{
-  const { value: models, existed, raw } = readJson(MODELS, {});
-  const next = models && typeof models === "object" ? models : {};
-  if (!next.providers || typeof next.providers !== "object" || Array.isArray(next.providers)) next.providers = {};
-
-  const removed = [];
-  for (const [id, p] of Object.entries(next.providers)) {
-    const ours = (id === PROVIDER || id.startsWith(`${PROVIDER}-`)) && p?.baseUrl === GATEWAY;
-    if (ours && !wanted.has(id)) {
-      delete next.providers[id];
-      removed.push(id);
-    }
-  }
-
-  let added = 0;
-  let updated = 0;
-  const taken = new Map();
-  for (const [id, p] of Object.entries(next.providers)) {
-    if (id !== PROVIDER && !id.startsWith(`${PROVIDER}-`)) taken.set(id, p?.baseUrl);
-  }
-  for (const [id, p] of wanted) {
-    const existing = next.providers[id];
-    if (existing && existing.baseUrl !== GATEWAY && !FORCE) {
-      fail(
-        `models.json already has a provider "${id}" pointing at ${existing.baseUrl}, not ${GATEWAY}.\n` +
-          `  That is probably yours, not this connector's. Rename it, or pass --force to overwrite it.`,
-      );
-      process.exit(1);
-    }
-    next.providers[id] = {
-      ...(existing && typeof existing === "object" ? existing : {}),
-      name: p.name,
-      api: existing?.api || p.api,
-      baseUrl: GATEWAY,
-      models: p.models,
-    };
-    if (existing) updated += 1;
-    else added += 1;
-  }
-
-  const res = writeJson(MODELS, next, existed, raw);
-  const bits = [];
-  if (added) bits.push(`${added} added`);
-  if (updated) bits.push(`${updated} refreshed`);
-  if (removed.length) bits.push(`removed ${removed.join(", ")}`);
-  say(
-    `→ models.json: ${wanted.size} provider(s)${bits.length ? ` (${bits.join("; ")})` : " already up to date"}` +
-      (res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""),
-  );
-}
-
-// 4. the keys, which are what magpie credits the usage to. Every channel provider
-//    gets the same key: it names the agent, not the channel.
-{
-  const { value: auth, existed, raw } = readJson(AUTH, {});
-  const next = auth && typeof auth === "object" ? auth : {};
-  const ids = wanted.size ? [...wanted.keys()] : [PROVIDER];
-  let changed = 0;
-  for (const id of ids) {
-    const before = next[id];
-    next[id] = { ...(before && typeof before === "object" ? before : {}), type: "api_key", key: KEY };
-    if (!before || before.key !== KEY) changed += 1;
-  }
-  const res = writeJson(AUTH, next, existed, raw);
-  say(
-    `→ auth.json: key ${KEY} on ${ids.length} provider(s)` +
-      (res.changed ? "" : " (already there)") +
-      (res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""),
-  );
-}
-
-// 5. pin: slot.js says where magpie may write
-{
+  const got = await fetchCatalogue();
   const slot = existsSync(SLOT_FILE) ? readFileSync(SLOT_FILE, "utf8") : null;
   if (slot === null) {
     fail(`no slot.js next to tools/ (${SLOT_FILE})`);
     process.exit(1);
   }
-  const pinned = fold(SETTINGS);
+  if (got.models) catalogue = got.models;
+  else {
+    const kept = /export const CATALOGUE = \[([\s\S]*?)\];/.exec(slot)?.[1]?.trim();
+    if (kept) {
+      try {
+        catalogue = JSON.parse(`[${kept}]`);
+      } catch {
+        catalogue = [];
+      }
+    }
+    warn(
+      `could not read magpie's model list (${got.error}).\n` +
+        `  Keeping the ${catalogue.length} entries already in slot.js. Start magpie and run this again.`,
+    );
+  }
+
   const rendered = slot
-    .replace(/^export const SETTINGS = .*$/m, `export const SETTINGS = ${JSON.stringify(pinned)};`)
-    .replace(/^export const PROVIDER = .*$/m, `export const PROVIDER = ${JSON.stringify(PROVIDER)};`);
+    .replace(/^export const SETTINGS = .*$/m, `export const SETTINGS = ${JSON.stringify(fold(MODELS))};`)
+    .replace(/^export const PROVIDER = .*$/m, `export const PROVIDER = ${JSON.stringify(PROVIDER)};`)
+    .replace(/^export const CATALOGUE = \[[\s\S]*?\];/m, `export const CATALOGUE = ${JSON.stringify(catalogue)};`);
   if (rendered === slot) {
-    say(`→ slot.js: already pinned to ${pinned}`);
+    say(`→ slot.js: already pinned to ${fold(MODELS)} with ${catalogue.length} models`);
   } else if (DRY) {
-    say(`→ slot.js: would pin SETTINGS = ${JSON.stringify(pinned)}, PROVIDER = ${JSON.stringify(PROVIDER)}`);
+    say(`→ slot.js: would pin ${fold(MODELS)} with ${catalogue.length} models`);
   } else {
     writeFileSync(SLOT_FILE, rendered);
-    say(`→ slot.js: pinned SETTINGS = ${JSON.stringify(pinned)}, PROVIDER = ${JSON.stringify(PROVIDER)}`);
+    say(`→ slot.js: pinned ${fold(MODELS)} with ${catalogue.length} models from ${GATEWAY}/models`);
   }
+}
+
+// 2. the provider, in its installed (inert) state. Connecting fills it in and
+//    disconnecting empties it again, so nothing here may overwrite a live
+//    connection: only a missing provider is created.
+{
+  const { value: models, existed, raw } = readJson(MODELS, {});
+  const next = models && typeof models === "object" ? models : {};
+  if (!next.providers || typeof next.providers !== "object" || Array.isArray(next.providers)) next.providers = {};
+  const existing = next.providers[PROVIDER];
+  if (existing) {
+    say(`→ models.json: provider "${PROVIDER}" already there (${existing.models?.length ?? 0} models, ${existing.baseUrl})`);
+  } else {
+    next.providers[PROVIDER] = { name: PROVIDER, api: "openai-completions", baseUrl: INERT, models: [] };
+    const res = writeJson(MODELS, next, existed, raw);
+    say(`→ models.json: provider "${PROVIDER}" created inert${res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""}`);
+  }
+}
+
+// 3. the key: FutureOS keeps it for the provider id, and it is what magpie credits
+{
+  const { value: auth, existed, raw } = readJson(AUTH, {});
+  const next = auth && typeof auth === "object" ? auth : {};
+  const before = next[PROVIDER];
+  next[PROVIDER] = { ...(before && typeof before === "object" ? before : {}), type: "api_key", key: KEY };
+  const res = writeJson(AUTH, next, existed, raw);
+  say(
+    `→ auth.json: key ${KEY} on "${PROVIDER}"` +
+      (res.changed ? "" : " (already there)") +
+      (res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""),
+  );
 }
 
 if (DRY) {
@@ -606,8 +443,6 @@ if (DRY) {
 
 say("");
 if (failed) process.exit(1);
-say("Done. In magpie → Agents → the FutureOS row, pick a model.");
-say("FutureOS reads defaultModel when a session starts: send the next message or open a new session.");
-say(`Undo: \`magpie ${AGENT_ID} default\` clears the model pointer, but FutureOS still lists and`);
-say(`falls back to magpie's models — for a real restore quit FutureOS and run install.sh --uninstall.`);
-say(`Re-sync after magpie gains models: node tools/pin-slot.mjs   (FutureOS quit)`);
+say("Done. In magpie → Agents → the FutureOS row, connect and pick a model or a group.");
+say("Then open FutureOS: it starts on that model, and its own picker offers every model magpie serves.");
+say("To undo: quit FutureOS, then run this script with --uninstall.");
