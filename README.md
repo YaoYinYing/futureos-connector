@@ -79,8 +79,8 @@ installer does the other two.
 
 | file | what goes in | who writes it afterwards |
 | --- | --- | --- |
-| `~/.future/agent/models.json` | one provider, `magpie`: `api: openai-completions`, `baseUrl: http://127.0.0.1:3425/v1`, and magpie's model catalogue as its model list | FutureOS's Agent — re-run the installer to re-sync |
-| `~/.future/agent/auth.json` | `magpie: { type: "api_key", key: "magpie-futureos" }` | the installer |
+| `~/.future/agent/models.json` | **one provider per channel** (`magpie / west-lake-ts`, `magpie / auto`, …): `api: openai-completions`, `baseUrl: http://127.0.0.1:3425/v1`, and that channel's models | FutureOS's Agent — re-run the installer to re-sync |
+| `~/.future/agent/auth.json` | `magpie-<channel>: { type: "api_key", key: "magpie-futureos" }`, for every channel provider | the installer |
 | `~/.future/agent/settings.json` | `defaultModel`, and the pinned path into `slot.js` | magpie, when you pick a model |
 
 Every write leaves a `*.bak-<timestamp>` copy beside the original, and nothing is
@@ -97,6 +97,41 @@ the plugin declares. Those two spellings are why this plugin writes two keys:
 | --- | --- | --- |
 | `defaultModel` | `magpie/group/levin-power` | FutureOS, when a session starts |
 | `magpieModel` | `group/levin-power` | magpie's Agents row (what it shows and reads back) |
+
+## Why there is one provider per channel
+
+A magpie model id is `"<channel>/<model>"`, and the same model usually arrives
+through several channels — an upstream key, a routing group, a tunnel. On the
+machine this was built on, 57 ids collapsed to 19 distinct names: five rows all
+called `DeepSeek V4.1 Flash 1017`, five `Qwen`, and so on, with nothing in
+FutureOS's picker to tell them apart.
+
+FutureOS shows the **provider name on the second line** of each row, which is the
+one place that says where a model comes from. So the connector writes one
+provider per channel — `magpie: {providers: {"magpie-west-lake-ts": …, "magpie-auto": …}}`
+— each named `magpie / <channel>`, and each holding its own models under magpie's
+own ids. The picker then reads:
+
+| first line | second line |
+| --- | --- |
+| Qwen | magpie / west-lake-ts |
+| Qwen | magpie / ollivander |
+| Qwen | magpie / auto |
+
+The channel cannot go in the model *name* instead: FutureOS refuses a name with a
+`·` or Chinese in it — `failed to save …: provider model name is invalid or too
+long` — and the picker truncates long names (`DeepSeek V4.1 Flash 1…`), so the
+channel would be the part that gets cut.
+
+Consequences worth knowing:
+
+- `defaultModel` reads `magpie-west-lake-ts/west-lake-ts/Qwen` — the provider,
+  then magpie's id. `connect()` derives the provider from the id magpie picked.
+- A channel magpie stops offering is removed from `models.json` on the next run,
+  and a `defaultModel` left pointing at a removed provider is moved to the
+  provider that still holds that model.
+- Providers of yours that are not named `magpie` or `magpie-…` are never touched;
+  one of ours is only removed when its `baseUrl` is this connector's gateway.
 
 `magpieModel` is not a FutureOS setting; FutureOS leaves unknown keys untouched,
 and magpie removes it again when you disconnect. Everything magpie writes is
@@ -181,9 +216,13 @@ a config without the key meant anyway.
 
 - **The model list is a snapshot.** magpie's catalogue is copied into FutureOS when
   you install, because FutureOS resolves `defaultModel` against its own provider
-  list. Models magpie gains later are not there until you re-run the installer
-  (quit FutureOS first). The Agents row can still pick them; FutureOS simply will
-  not find them.
+  list. Models — and whole channels — that magpie gains later are not there until
+  you re-run the installer (quit FutureOS first). The Agents row can still pick
+  them; FutureOS simply will not find them.
+- **Channels appear as providers, not inside the name.** If you would rather see
+  `Qwen (west-lake-ts)` on one line, that is a name change FutureOS refuses when it
+  contains a `·`; ASCII forms like `Qwen (west-lake-ts)` do work, and the connector
+  could be pointed at that instead.
 - **`magpieModel` is one stray key.** FutureOS ignores settings keys it does not
   know, and magpie removes the key on disconnect — but if FutureOS ever rewrote
   `settings.json` from a typed struct instead of merging, the key would disappear
@@ -227,6 +266,15 @@ Technology (hangzhou) Co., Ltd), magpie 0.1.5085, Node 26.12.0:
   against a copy taken before connecting: identical); the stray `magpieModel` key
   is gone.
 - Without the pin, the plugin refuses to load and `magpie ls` has no FutureOS row.
+
+Then, after the channel split (same machine, magpie 0.1.5085): the catalogue's 57
+ids became 6 provider-channel pairs — `magpie / auto` (20 models),
+`magpie / ollivander` (22), `magpie / west-lake-direct` (4),
+`magpie / west-lake-ts` (5), `magpie / west-lake-local-tunnel` (5),
+`magpie / group` (1) — each with the key set. `magpie futureos west-lake-ts/Qwen`
+wrote `defaultModel: "magpie-west-lake-ts/west-lake-ts/Qwen"`, a run with it
+produced `"agent":"futureos"`, `"req":"west-lake-ts/Qwen"`, and
+`magpie futureos default` restored `settings.json` byte for byte again.
 
 Two things the build hit that later bit someone, both fixed here: a local
 `magpie plugin add ./dir` needs `main` in `package.json`, and a long `data:` URI in
