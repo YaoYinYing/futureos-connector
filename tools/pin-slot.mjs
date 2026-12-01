@@ -29,7 +29,7 @@
 // Everything is idempotent: files are written only when a value really changes,
 // and each write leaves a .bak-<timestamp> copy beside the original.
 
-import { readFileSync, writeFileSync, existsSync, copyFileSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, copyFileSync, rmSync } from "node:fs";
 import { connect } from "node:net";
 import { homedir, platform } from "node:os";
 import { join, dirname } from "node:path";
@@ -243,6 +243,142 @@ function buildProviders(models) {
   ]);
 }
 
+// ---------------------------------------------------------------- snapshot
+
+// What FutureOS looked like before this connector touched it, so `--uninstall`
+// can put it back exactly: FutureOS's provider list is not something magpie can
+// restore on disconnect (magpie only restores keys in the one file a plugin
+// names), and the provider this connector adds lives in models.json.
+const SNAPSHOT = join(AGENT_DIR, ".magpie-connector-original.json");
+
+function takeSnapshot() {
+  if (existsSync(SNAPSHOT)) return null; // first install only: never overwrite the original
+  const snap = { createdAt: new Date().toISOString(), futureHome: HOME_DIR, files: {} };
+  for (const [name, file] of [["settings", SETTINGS], ["models", MODELS], ["auth", AUTH]]) {
+    snap.files[name] = existsSync(file) ? { existed: true, raw: readFileSync(file, "utf8") } : { existed: false };
+  }
+  if (DRY) return snap;
+  writeFileSync(SNAPSHOT, JSON.stringify(snap, null, 2) + "\n");
+  return snap;
+}
+
+
+// after our keys are removed, if the document is what the snapshot held, write the
+// snapshot's own text back so the file keeps its original formatting
+function restoreIfSame(file, value, snapEntry, existed) {
+  if (!existed || !snapEntry?.existed) return false;
+  try {
+    if (JSON.stringify(JSON.parse(snapEntry.raw)) !== JSON.stringify(value)) return false;
+  } catch {
+    return false;
+  }
+  if (!DRY) writeFileSync(file, snapEntry.raw);
+  return true;
+}
+
+function isOurs(id, provider) {
+  return (id === PROVIDER || id.startsWith(`${PROVIDER}-`)) && (!provider?.baseUrl || provider.baseUrl === GATEWAY);
+}
+
+// ---------------------------------------------------------------- --uninstall
+
+if (flag("uninstall")) {
+  const snap = existsSync(SNAPSHOT) ? JSON.parse(readFileSync(SNAPSHOT, "utf8")) : null;
+  const running = await agentAnswers();
+  if (running === true && !FORCE && !DRY) {
+    fail(
+      `FutureOS is running (it answers on ${SOCKET}).\n` +
+        `  Quit FutureOS so nothing rewrites models.json underneath this, then run it again.`,
+    );
+    process.exit(1);
+  }
+
+  // models.json: drop this connector's providers; drop the file if it was not
+  // there before and holds nothing else
+  {
+    const { value: models, existed, raw } = readJson(MODELS, {});
+    const next = models && typeof models === "object" ? models : {};
+    if (next.providers && typeof next.providers === "object") {
+      const gone = Object.keys(next.providers).filter((id) => isOurs(id, next.providers[id]));
+      for (const id of gone) delete next.providers[id];
+      say(gone.length ? `→ models.json: removed ${gone.join(", ")}` : "→ models.json: nothing of this connector's");
+    }
+    const empty = !next.providers || Object.keys(next.providers).length === 0;
+    const pristine = snap ? !snap.files.models.existed : empty;
+    if (pristine && empty && existed) {
+      if (!DRY) rmSync(MODELS);
+      say("→ models.json: removed (FutureOS had none before)");
+    } else if (existed) {
+      if (restoreIfSame(MODELS, next, snap?.files?.models, existed)) say("→ models.json: restored byte for byte");
+      else writeJson(MODELS, next, existed, raw);
+    }
+  }
+
+  // auth.json: our keys only
+  {
+    const { value: auth, existed } = readJson(AUTH, {});
+    const next = auth && typeof auth === "object" ? auth : {};
+    const gone = Object.keys(next).filter((id) => id === PROVIDER || id.startsWith(`${PROVIDER}-`));
+    for (const id of gone) delete next[id];
+    const empty = Object.keys(next).length === 0;
+    const pristine = snap ? !snap.files.auth.existed : empty;
+    if (pristine && empty && existed) {
+      if (!DRY) rmSync(AUTH);
+      say("→ auth.json: removed (FutureOS had none before)");
+    } else if (existed) {
+      const { raw } = readJson(AUTH, {});
+      if (restoreIfSame(AUTH, next, snap?.files?.auth, existed)) say("→ auth.json: restored byte for byte");
+      else writeJson(AUTH, next, existed, raw);
+      say(gone.length ? `→ auth.json: removed ${gone.join(", ")}` : "→ auth.json: nothing of this connector's");
+    }
+  }
+
+  // settings.json: the model pointer, back to what it was (or gone)
+  {
+    const { value: settings, existed, raw } = readJson(SETTINGS, {});
+    const next = settings && typeof settings === "object" ? settings : {};
+    delete next.magpieModel;
+    const current = typeof next.defaultModel === "string" ? next.defaultModel : "";
+    const ours = current === "" || current.startsWith(`${PROVIDER}/`) || /^magpie-[a-z0-9_-]+\//.test(current);
+    const before = snap?.files?.settings;
+    if (ours) {
+      if (before && before.existed) {
+        const old = JSON.parse(before.raw);
+        if (Object.prototype.hasOwnProperty.call(old, "defaultModel")) next.defaultModel = old.defaultModel;
+        else delete next.defaultModel;
+      } else {
+        delete next.defaultModel;
+      }
+      say(`→ settings.json: defaultModel restored to ${JSON.stringify(next.defaultModel ?? null)}`);
+    } else {
+      say(`→ settings.json: left "${current}" alone (it is not this connector's)`);
+    }
+    const empty = Object.keys(next).length === 0;
+    const pristine = snap ? !snap.files.settings.existed : empty;
+    if (pristine && empty && existed) {
+      if (!DRY) rmSync(SETTINGS);
+      say("→ settings.json: removed (FutureOS had none before)");
+    } else if (existed) {
+      if (restoreIfSame(SETTINGS, next, snap?.files?.settings, existed)) say("→ settings.json: restored byte for byte");
+      else writeJson(SETTINGS, next, existed, raw);
+    }
+  }
+
+  // slot.js forgets the pin, so a reloaded plugin refuses to load instead of
+  // writing into a provider that is gone
+  if (!DRY && existsSync(SLOT_FILE)) {
+    const slot = readFileSync(SLOT_FILE, "utf8")
+      .replace(/^export const SETTINGS = .*$/m, "export const SETTINGS = null;")
+      .replace(/^export const PROVIDER = .*$/m, 'export const PROVIDER = "magpie";');
+    writeFileSync(SLOT_FILE, slot);
+    say("→ slot.js: unpinned");
+  }
+  if (!DRY && existsSync(SNAPSHOT)) rmSync(SNAPSHOT);
+  say("");
+  say(DRY ? "Dry run: nothing was written." : "FutureOS is back to its own settings. Remove the plugin from magpie with: magpie plugin rm futureos-connector");
+  process.exit(failed ? 1 : 0);
+}
+
 // ---------------------------------------------------------------- --list
 
 if (LIST) {
@@ -292,7 +428,10 @@ if (running === true && !FORCE && !DRY) {
   process.exit(1);
 }
 
-// 1. magpie's catalogue, grouped into one provider per channel
+// 0. remember what FutureOS looked like, so --uninstall can restore it
+if (!DRY && takeSnapshot()) say(`→ snapshot: ${SNAPSHOT.split("/").pop()}`);
+
+// 1. magpie's catalogue, as one provider's model list
 let wanted = new Map();
 let syncWarning = null;
 {
@@ -334,10 +473,15 @@ let syncWarning = null;
   const had = Object.prototype.hasOwnProperty.call(next, "defaultModel");
   if (!had) next.defaultModel = "";
   const current = typeof next.defaultModel === "string" ? next.defaultModel : "";
+  const currentModels = readJson(MODELS, {}).value;
+  const allProviders = new Map([
+    ...Object.entries(currentModels?.providers ?? {}),
+    ...[...wanted.entries()].filter(([id]) => !currentModels?.providers?.[id]),
+  ]);
   const cut = current.indexOf("/");
   if (cut > 0) {
     const provider = current.slice(0, cut);
-    if (!wanted.has(provider)) {
+    if (!allProviders.has(provider)) {
       const holder = [...wanted.entries()].filter(([, p]) => p.models.some((m) => m.id === current.slice(cut + 1)));
       if (holder.length === 1) {
         next.defaultModel = `${holder[0][0]}/${current.slice(cut + 1)}`;

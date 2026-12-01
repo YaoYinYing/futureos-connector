@@ -3,6 +3,7 @@
 # may write. Windows counterpart of install.sh.
 #
 #   .\install.ps1                 set up FutureOS and pin it (quit FutureOS first)
+#   .\install.ps1 -Uninstall      remove the plugin and put FutureOS back as it was
 #   .\install.ps1 -List           show what is set up now, change nothing
 #   .\install.ps1 -DryRun         say what would change, write nothing
 #   .\install.ps1 -NoModels       keep FutureOS's model list as it is
@@ -24,6 +25,7 @@
 # magpie writes exactly one file.
 param(
   [switch]$List,
+  [switch]$Uninstall,
   [switch]$DryRun,
   [switch]$NoModels,
   [switch]$Force,
@@ -89,6 +91,7 @@ if (-not $Force) {
 
 # the flags that belong to tools/pin-slot.mjs
 $pinArgs = @()
+if ($Uninstall) { $pinArgs += "--uninstall" }
 if ($List) { $pinArgs += "--list" }
 if ($DryRun) { $pinArgs += "--dry-run" }
 if ($NoModels) { $pinArgs += "--no-models" }

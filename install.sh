@@ -32,6 +32,7 @@ NAME=futureos-connector
 AGENT=futureos
 PIN_FLAGS=""
 LINK=no
+UNINSTALL=no
 want_value=no
 for arg in "$@"; do
   if [ "$want_value" = yes ]; then
@@ -41,6 +42,7 @@ for arg in "$@"; do
   fi
   case $arg in
     --list | --dry-run | --no-models | --force) PIN_FLAGS="$PIN_FLAGS $arg" ;;
+    --uninstall) PIN_FLAGS="$PIN_FLAGS $arg"; UNINSTALL=yes ;;
     --gateway | --key | --provider | --dir) PIN_FLAGS="$PIN_FLAGS $arg"; want_value=yes ;;
     --link) LINK=yes ;;
     -h | --help)
@@ -95,6 +97,7 @@ if ! MAGPIE=$(resolve_magpie); then
   ~/Applications/magpie.app. If it lives elsewhere:
       MAGPIE=/path/to/magpie.app/Contents/MacOS/magpie sh install.sh"
 fi
+CFG=${MAGPIE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/magpie}
 say "→ magpie: $MAGPIE"
 
 # Stop before touching magpie if FutureOS is mid-flight: its Agent owns
@@ -131,12 +134,25 @@ if [ "$LINK" = yes ]; then
   esac
 fi
 
+if [ "$UNINSTALL" = yes ]; then
+  # nothing to install: the plugin is already here (or not), and its own copy knows
+  # where FutureOS's files are, which a fresh clone may not
+  for dir in "$CFG/plugins/node_modules/$NAME" "$(dirname "$0")"; do
+    if [ -f "$dir/tools/pin-slot.mjs" ]; then
+      node "$dir/tools/pin-slot.mjs" $PIN_FLAGS || die "uninstall failed (see above)"
+      "$MAGPIE" plugin rm "$NAME" </dev/null >/dev/null 2>&1 || true
+      say "→ plugin removed from magpie"
+      exit 0
+    fi
+  done
+  die "could not find $NAME's tools/pin-slot.mjs; run it from the plugin folder"
+fi
+
 say "→ installing $SPEC"
 "$MAGPIE" plugin add "$SPEC" </dev/null || die "magpie plugin add failed"
 
 # The installed copy, not the clone: magpie loads plugins from its own folder,
 # so that is the slot.js magpie reads.
-CFG=${MAGPIE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/magpie}
 PLUGIN_DIR=$(node -e '
 const { readdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
