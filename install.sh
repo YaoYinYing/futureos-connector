@@ -27,12 +27,14 @@
 set -eu
 
 SPEC=${SPEC:-github:YaoYinYing/futureos-connector}
+RAW_BASE=${RAW_BASE:-https://raw.githubusercontent.com/YaoYinYing/futureos-connector/main}
 NAME=futureos-connector
 # magpie's CLI takes the agent id for model commands, the package name for plugin commands
 AGENT=futureos
 PIN_FLAGS=""
 LINK=no
 UNINSTALL=no
+RESET=no
 want_value=no
 for arg in "$@"; do
   if [ "$want_value" = yes ]; then
@@ -43,7 +45,7 @@ for arg in "$@"; do
   case $arg in
     --list | --dry-run | --no-models | --force) PIN_FLAGS="$PIN_FLAGS $arg" ;;
     --uninstall) PIN_FLAGS="$PIN_FLAGS $arg"; UNINSTALL=yes ;;
-    --reset) PIN_FLAGS="$PIN_FLAGS $arg" ;;
+    --reset) PIN_FLAGS="$PIN_FLAGS $arg"; RESET=yes ;;
     --gateway | --key | --provider | --dir) PIN_FLAGS="$PIN_FLAGS $arg"; want_value=yes ;;
     --link) LINK=yes ;;
     -h | --help)
@@ -94,16 +96,20 @@ resolve_magpie() {
 command -v node >/dev/null 2>&1 || die "node is not on PATH — install Node.js 18 or newer, then run this again"
 
 if ! MAGPIE=$(resolve_magpie); then
-  die "no magpie found. Looked on PATH, then in /Applications/magpie.app and
+  if [ "$UNINSTALL" = yes ] || [ "$RESET" = yes ]; then
+    MAGPIE=""   # restoring FutureOS does not need magpie; only the plugin removal does
+  else
+    die "no magpie found. Looked on PATH, then in /Applications/magpie.app and
   ~/Applications/magpie.app. If it lives elsewhere:
       MAGPIE=/path/to/magpie.app/Contents/MacOS/magpie sh install.sh"
+  fi
 fi
 CFG=${MAGPIE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/magpie}
-say "→ magpie: $MAGPIE"
+[ -n "$MAGPIE" ] && say "→ magpie: $MAGPIE"
 
 # Stop before touching magpie if FutureOS is mid-flight: its Agent owns
 # models.json, and a provider written underneath it is lost at its next save.
-case " $PIN_FLAGS " in *" --force "*) ;; *)
+case " $PIN_FLAGS " in *" --force "*|*" --reset "*) ;; *)
   if node -e '
 const { existsSync } = require("node:fs");
 const { connect } = require("node:net");
@@ -135,19 +141,44 @@ if [ "$LINK" = yes ]; then
   esac
 fi
 
-if [ "$UNINSTALL" = yes ]; then
-  # nothing to install: the plugin is already here (or not), and its own copy knows
-  # where FutureOS's files are, which a fresh clone may not
-  # the local copy first: the installed one may predate --uninstall
-  for dir in "$(dirname "$0")" "$CFG/plugins/node_modules/$NAME"; do
-    if [ -f "$dir/tools/pin-slot.mjs" ]; then
-      node "$dir/tools/pin-slot.mjs" $PIN_FLAGS || die "uninstall failed (see above)"
-      "$MAGPIE" plugin rm "$NAME" </dev/null >/dev/null 2>&1 || true
-      say "→ plugin removed from magpie"
-      exit 0
+# The script that does the work lives in the plugin. Piped through `sh` there is no
+# script directory to look in, and an installed copy can predate this installer, so
+# find one in this order:
+#   1. beside this file, when it really is a file (a clone, or a saved installer)
+#   2. the newest published copy, so `curl … | sh -s -- --uninstall` works on a
+#      machine where nothing is installed any more
+#   3. the installed plugin, offline
+find_tool() {
+  if [ -f "$0" ]; then
+    here=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || here=
+    if [ -n "$here" ] && [ -f "$here/tools/pin-slot.mjs" ]; then
+      printf '%s' "$here/tools/pin-slot.mjs"
+      return 0
     fi
-  done
-  die "could not find $NAME's tools/pin-slot.mjs; run it from the plugin folder"
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    tmp=$(mktemp -d 2>/dev/null || true)
+    if [ -n "$tmp" ] && curl -fsSL "$RAW_BASE/tools/pin-slot.mjs" -o "$tmp/pin-slot.mjs" 2>/dev/null; then
+      printf '%s' "$tmp/pin-slot.mjs"
+      return 0
+    fi
+  fi
+  if [ -f "$CFG/plugins/node_modules/$NAME/tools/pin-slot.mjs" ]; then
+    printf '%s' "$CFG/plugins/node_modules/$NAME/tools/pin-slot.mjs"
+    return 0
+  fi
+  return 1
+}
+
+if [ "$UNINSTALL" = yes ] || [ "$RESET" = yes ]; then
+  TOOL=$(find_tool) || die "could not find $NAME's tools/pin-slot.mjs, and could not download it."
+  say "→ using $TOOL"
+  node "$TOOL" $PIN_FLAGS || die "uninstall failed (see above)"
+  if [ "$UNINSTALL" = yes ] && [ -n "$MAGPIE" ]; then
+    "$MAGPIE" plugin rm "$NAME" </dev/null >/dev/null 2>&1 || true
+    say "→ plugin removed from magpie"
+  fi
+  exit 0
 fi
 
 say "→ installing $SPEC"
