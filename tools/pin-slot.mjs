@@ -179,19 +179,79 @@ async function fetchCatalogue() {
   }
 }
 
-// magpie's /v1/models -> one entry in FutureOS's provider. Prices are left out
-// on purpose: magpie quotes them per token in a currency FutureOS asks for per
-// 1M tokens, and guessing the currency would mislabel every request.
+// magpie's /v1/models -> provider models, grouped by the channel in each id.
+//
+// A magpie model id is "<channel>/<model>": the same model is offered through
+// several channels (an upstream key, a routing group, a tunnel), so 69 ids can
+// collapse to a handful of names. FutureOS shows the provider name on the
+// second line of its picker, so one FutureOS provider per channel is what makes
+// the channels tellable apart — the model name alone cannot, and a name with a
+// "·" or Chinese in it is refused ("provider model name is invalid or too long").
+function channelOf(id) {
+  const cut = id.indexOf("/");
+  return cut > 0 ? id.slice(0, cut) : "";
+}
+
+// FutureOS's provider-id charset: lowercase letters, digits, '-', '_'.
+function slug(text) {
+  const s = String(text).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  return s || "misc";
+}
+
+function providerFor(channel) {
+  return channel ? `${PROVIDER}-${slug(channel)}` : PROVIDER;
+}
+
+// model names must be printable ASCII and reasonably short
+function cleanName(m, id) {
+  const raw = String(m?.display_name || m?.magpie_label || id);
+  const ascii = raw.replace(/[^\x20-\x7e]/g, " ").replace(/\s+/g, " ").trim();
+  const name = ascii || id.slice(id.indexOf("/") + 1) || id;
+  return name.length > 60 ? name.slice(0, 60).trim() : name;
+}
+
+// magpie's /v1/models -> one entry in FutureOS's provider. Prices are left out on
+// purpose: magpie quotes them per token in a currency FutureOS asks for per 1M
+// tokens, and guessing the currency would mislabel every request.
 function toProviderModel(m) {
+  const id = String(m?.id ?? "");
+  if (!id) return null;
   const input = Array.isArray(m?.modalities?.input) ? m.modalities.input : ["text"];
   return {
-    id: String(m?.id ?? ""),
-    name: String(m?.display_name || m?.magpie_label || m?.id || ""),
+    id,
+    name: cleanName(m, id),
     modalities: input.includes("image") ? ["text", "image"] : ["text"],
     contextWindow: Number(m?.context_window || m?.context_length || 0) || 128000,
     maxTokens: Number(m?.max_output_tokens || 0) || 16384,
     reasoning: Boolean(m?.reasoning),
   };
+}
+
+// group the catalogue by channel, one FutureOS provider each
+function buildProviders(models) {
+  const groups = new Map();
+  for (const m of models) {
+    const ch = channelOf(m.id);
+    if (!groups.has(ch)) groups.set(ch, []);
+    groups.get(ch).push(m);
+  }
+  const out = new Map();
+  for (const [ch, list] of groups) {
+    const id = providerFor(ch);
+    const seen = new Map();
+    const models = list.map((m) => {
+      const n = seen.get(m.name) ?? 0;
+      seen.set(m.name, n + 1);
+      return n === 0 ? m : { ...m, name: `${m.name} (${n + 1})` };
+    });
+    out.set(id, {
+      name: ch ? `${PROVIDER} / ${ch}` : PROVIDER,
+      api: "openai-completions",
+      baseUrl: GATEWAY,
+      models,
+    });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- --list
@@ -200,17 +260,19 @@ if (LIST) {
   const settings = readJson(SETTINGS, {}).value;
   const models = readJson(MODELS, {}).value;
   const auth = readJson(AUTH, {}).value;
-  const provider = models?.providers?.[PROVIDER];
+  const providers = models?.providers && typeof models.providers === "object" ? models.providers : {};
+  const ours = Object.entries(providers).filter(([id, p]) => (id === PROVIDER || id.startsWith(`${PROVIDER}-`)) && p?.baseUrl);
   say(`FutureOS home : ${HOME_DIR}${existsSync(AGENT_DIR) ? "" : "  (no agent folder — has FutureOS run yet?)"}`);
   say(`settings.json : ${SETTINGS}${existsSync(SETTINGS) ? "" : "  (missing)"}`);
   say(`defaultModel  : ${JSON.stringify(settings?.defaultModel ?? null)}`);
-  say(`provider      : ${PROVIDER}${provider ? "" : "  (not configured)"}`);
-  if (provider) {
-    say(`  api         : ${provider.api ?? "?"}`);
-    say(`  baseUrl     : ${provider.baseUrl ?? "?"}`);
-    say(`  models      : ${Array.isArray(provider.models) ? provider.models.length : 0}`);
+  say(`providers     : ${ours.length ? "" : "(none of this connector's yet)"}`);
+  for (const [id, p] of ours) {
+    const keyed = auth?.[id]?.key ? "key set" : "NO KEY";
+    say(`  ${id.padEnd(28)} ${String(p.models?.length ?? 0).padStart(3)} models  ${p.name ?? ""}  (${keyed})`);
   }
-  say(`auth.json key : ${auth?.[PROVIDER]?.key ? `set (${auth[PROVIDER].key})` : "not set"}`);
+  for (const [id, p] of ours) {
+    if (!p.baseUrl.startsWith(GATEWAY)) say(`  note: ${id} points at ${p.baseUrl}, not ${GATEWAY}`);
+  }
   const pinned = existsSync(SLOT_FILE) ? readFileSync(SLOT_FILE, "utf8") : "";
   const pinnedPath = /export const SETTINGS = (null|"[^"]*")/.exec(pinned)?.[1] ?? "?";
   say(`slot.js       : SETTINGS = ${pinnedPath}`);
@@ -241,86 +303,147 @@ if (running === true && !FORCE && !DRY) {
   process.exit(1);
 }
 
-// 1. settings.json — the file magpie writes. defaultModel has to exist there
+// 1. magpie's catalogue, grouped into one provider per channel
+let wanted = new Map();
+let syncWarning = null;
+{
+  const { value: models } = readJson(MODELS, {});
+  const existing = models?.providers && typeof models.providers === "object" ? models.providers : {};
+  if (!NO_MODELS) {
+    const got = await fetchCatalogue();
+    if (got.models) {
+      wanted = buildProviders(got.models);
+      say(`→ magpie catalogue: ${got.models.length} models in ${wanted.size} channels from ${GATEWAY}/models`);
+    } else {
+      syncWarning = got.error;
+    }
+  }
+  if (wanted.size === 0) {
+    // no catalogue: keep whatever providers this connector already made
+    for (const [id, p] of Object.entries(existing)) {
+      if ((id === PROVIDER || id.startsWith(`${PROVIDER}-`)) && p?.baseUrl === GATEWAY) wanted.set(id, p);
+    }
+    if (syncWarning) {
+      warn(
+        `could not read magpie's model list (${syncWarning}).\n` +
+          `  Keeping the ${wanted.size} provider(s) already there. Start magpie and run this again\n` +
+          `  to sync the catalogue, or pass --no-models to skip it silently.`,
+      );
+    }
+  }
+}
+
+// 2. settings.json — the file magpie writes. defaultModel has to exist there
 //    first: magpie restores the previous value of every key it writes, and a key
 //    that was absent before comes back as the value instead of disappearing.
+//    A defaultModel left pointing at a provider that no longer exists is moved
+//    to the provider that now holds that model.
 {
   const { value: settings, existed, raw } = readJson(SETTINGS, {});
   const next = settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
   const had = Object.prototype.hasOwnProperty.call(next, "defaultModel");
   if (!had) next.defaultModel = "";
+  const current = typeof next.defaultModel === "string" ? next.defaultModel : "";
+  const cut = current.indexOf("/");
+  if (cut > 0) {
+    const provider = current.slice(0, cut);
+    if (!wanted.has(provider)) {
+      const holder = [...wanted.entries()].filter(([, p]) => p.models.some((m) => m.id === current.slice(cut + 1)));
+      if (holder.length === 1) {
+        next.defaultModel = `${holder[0][0]}/${current.slice(cut + 1)}`;
+        say(`→ settings.json: defaultModel moved to ${next.defaultModel} (its provider was split by channel)`);
+      } else if (syncWarning) {
+        // nothing to compare against; leave the value alone
+      } else {
+        warn(`defaultModel is "${current}" but no provider holds that model any more; leaving it. Pick a model in magpie's Agents row.`);
+      }
+    }
+  }
   const res = writeJson(SETTINGS, next, existed, raw);
-  if (res.changed) {
-    say(`${had ? "→" : "→"} settings.json: ${had ? "defaultModel already there" : "added defaultModel: \"\" (so magpie can put it back)"}${res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""}`);
+  if (res.changed && !had) {
+    say(`→ settings.json: added defaultModel (so magpie can put it back)${res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""}`);
+  } else if (res.changed) {
+    say(`→ settings.json: updated${res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""}`);
   } else {
-    say("→ settings.json: defaultModel present, nothing to do");
+    say("→ settings.json: up to date");
   }
 }
 
-// 2. the provider in models.json, with magpie's catalogue as its model list
-let providerModels = [];
+// 3. models.json — one provider per channel. Providers this connector wrote
+//    before (same gateway) that are no longer part of the catalogue are removed,
+//    so a channel magpie dropped does not linger in FutureOS's picker.
 {
   const { value: models, existed, raw } = readJson(MODELS, {});
   const next = models && typeof models === "object" ? models : {};
   if (!next.providers || typeof next.providers !== "object" || Array.isArray(next.providers)) next.providers = {};
-  const existing = next.providers[PROVIDER];
-  const keepModels = existing && Array.isArray(existing.models) ? existing.models : [];
 
-  if (!NO_MODELS) {
-    const got = await fetchCatalogue();
-    if (got.models) {
-      providerModels = got.models;
-      say(`→ magpie catalogue: ${providerModels.length} models from ${GATEWAY}/models`);
-    } else {
-      providerModels = keepModels;
-      warn(
-        `could not read magpie's model list (${got.error}).\n` +
-          `  Keeping ${keepModels.length} model(s) already there. Start magpie and run this again\n` +
-          `  to sync the catalogue, or pass --no-models to skip it silently.`,
-      );
+  const removed = [];
+  for (const [id, p] of Object.entries(next.providers)) {
+    const ours = (id === PROVIDER || id.startsWith(`${PROVIDER}-`)) && p?.baseUrl === GATEWAY;
+    if (ours && !wanted.has(id)) {
+      delete next.providers[id];
+      removed.push(id);
     }
-  } else {
-    providerModels = keepModels;
   }
 
-  if (existing && existing.baseUrl && existing.baseUrl !== GATEWAY && !FORCE) {
-    fail(
-      `models.json already has a provider "${PROVIDER}" pointing at ${existing.baseUrl}, not ${GATEWAY}.\n` +
-        `  That is probably yours, not this connector's. Rename it, or pass --force to overwrite it.`,
-    );
-    process.exit(1);
+  let added = 0;
+  let updated = 0;
+  const taken = new Map();
+  for (const [id, p] of Object.entries(next.providers)) {
+    if (id !== PROVIDER && !id.startsWith(`${PROVIDER}-`)) taken.set(id, p?.baseUrl);
+  }
+  for (const [id, p] of wanted) {
+    const existing = next.providers[id];
+    if (existing && existing.baseUrl !== GATEWAY && !FORCE) {
+      fail(
+        `models.json already has a provider "${id}" pointing at ${existing.baseUrl}, not ${GATEWAY}.\n` +
+          `  That is probably yours, not this connector's. Rename it, or pass --force to overwrite it.`,
+      );
+      process.exit(1);
+    }
+    next.providers[id] = {
+      ...(existing && typeof existing === "object" ? existing : {}),
+      name: p.name,
+      api: existing?.api || p.api,
+      baseUrl: GATEWAY,
+      models: p.models,
+    };
+    if (existing) updated += 1;
+    else added += 1;
   }
 
-  next.providers[PROVIDER] = {
-    ...(existing && typeof existing === "object" ? existing : {}),
-    name: existing?.name || PROVIDER,
-    // FutureOS's protocol names: openai-completions, openai-responses, anthropic
-    api: existing?.api || "openai-completions",
-    baseUrl: GATEWAY,
-    models: providerModels,
-  };
   const res = writeJson(MODELS, next, existed, raw);
+  const bits = [];
+  if (added) bits.push(`${added} added`);
+  if (updated) bits.push(`${updated} refreshed`);
+  if (removed.length) bits.push(`removed ${removed.join(", ")}`);
   say(
-    res.changed
-      ? `→ models.json: provider "${PROVIDER}" with ${providerModels.length} models${res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""}`
-      : `→ models.json: provider "${PROVIDER}" already up to date`,
+    `→ models.json: ${wanted.size} provider(s)${bits.length ? ` (${bits.join("; ")})` : " already up to date"}` +
+      (res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""),
   );
 }
 
-// 3. the key, which is what magpie credits the usage to
+// 4. the keys, which are what magpie credits the usage to. Every channel provider
+//    gets the same key: it names the agent, not the channel.
 {
   const { value: auth, existed, raw } = readJson(AUTH, {});
   const next = auth && typeof auth === "object" ? auth : {};
-  next[PROVIDER] = { ...(next[PROVIDER] && typeof next[PROVIDER] === "object" ? next[PROVIDER] : {}), type: "api_key", key: KEY };
+  const ids = wanted.size ? [...wanted.keys()] : [PROVIDER];
+  let changed = 0;
+  for (const id of ids) {
+    const before = next[id];
+    next[id] = { ...(before && typeof before === "object" ? before : {}), type: "api_key", key: KEY };
+    if (!before || before.key !== KEY) changed += 1;
+  }
   const res = writeJson(AUTH, next, existed, raw);
   say(
-    res.changed
-      ? `→ auth.json: key for "${PROVIDER}" is ${KEY}${res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""}`
-      : `→ auth.json: key for "${PROVIDER}" already ${KEY}`,
+    `→ auth.json: key ${KEY} on ${ids.length} provider(s)` +
+      (res.changed ? "" : " (already there)") +
+      (res.backup ? `  [backup ${res.backup.split("/").pop()}]` : ""),
   );
 }
 
-// 4. pin: slot.js says where magpie may write
+// 5. pin: slot.js says where magpie may write
 {
   const slot = existsSync(SLOT_FILE) ? readFileSync(SLOT_FILE, "utf8") : null;
   if (slot === null) {

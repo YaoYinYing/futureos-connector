@@ -30,6 +30,19 @@ if (!SETTINGS) {
 // Both live in settings.json; magpie keeps what each key held before and puts
 // everything back when it disconnects.
 const BARE = "magpieModel";
+const base = PROVIDER;
+
+// FutureOS gets one provider per magpie channel, so its model picker can tell the
+// same model apart when it arrives through several upstream keys (the provider
+// name is the second line there). A magpie model id carries the channel as its
+// first segment: "west-lake-ts/Qwen" -> provider "magpie-west-lake-ts". This has
+// to match tools/pin-slot.mjs, which creates the providers and their models.
+function providerFor(id) {
+  const cut = id.indexOf("/");
+  if (cut <= 0) return base;
+  const channel = id.slice(0, cut).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  return channel ? `${base}-${channel}` : base;
+}
 
 export const agent = {
   id: "futureos",
@@ -54,8 +67,8 @@ export function connect({ model }) {
   const id = (model && model.id) || "";
   if (!id) return {};
   return {
-    // what FutureOS actually reads
-    defaultModel: `${PROVIDER}/${id}`,
+    // what FutureOS actually reads: the channel's provider, then magpie's own id
+    defaultModel: `${providerFor(id)}/${id}`,
     // what magpie shows on the row, and reads back as the current model
     [BARE]: id,
   };

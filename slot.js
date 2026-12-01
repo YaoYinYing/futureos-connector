@@ -25,7 +25,7 @@
 
 // FutureOS's settings.json, absolute: ~/.future/agent/settings.json on every
 // platform (or $FUTURE_HOME/agent/settings.json), or whatever --dir says.
-export const SETTINGS = null;
+export const SETTINGS = "~/.future/agent/settings.json";
 
 // The provider id in models.json that points at magpie's gateway. Its models
 // are magpie's, so `defaultModel` reads "<PROVIDER>/<magpie model id>".
