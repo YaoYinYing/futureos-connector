@@ -122,14 +122,21 @@ provider：渠道会变，作为「结构」写进别的应用，每次变动都
    和安装前一模一样（`future-agent: no model configured yet`），也不会再经过 magpie。
    实测：断开前 57 个模型，断开后 0 个，之后再跑一次完全没有产生 magpie 用量。
 
-   如果你要连 provider 条目和 key 也一并清掉（出厂级还原）：
+   如果你要连 provider 条目和 key 也一并清掉（出厂级还原）——克隆里跑，或直接从仓库跑：
 
    ```sh
-   sh install.sh --uninstall      # Windows: .\install.ps1 -Uninstall
+   sh install.sh --uninstall                       # 在克隆目录里
+   curl -fsSL https://raw.githubusercontent.com/YaoYinYing/futureos-connector/main/install.sh | sh -s -- --uninstall
    ```
+
+   `-s --` 不能省：否则 `sh` 会把 `--uninstall` 当成它自己的选项。通过管道执行时没有脚本
+   目录，安装器会下载最新的 `tools/pin-slot.mjs` 来跑——即使插件已经被移除也能用。
 
    它会删掉 provider、key，并把 `models.json`、`settings.json`、`auth.json` 恢复成安装前
    原样——如果本来没有这些文件，就删掉。
+
+   旧版本连接留下的 provider 没有对应的还原记录，那一次断开不会起作用。退出 FutureOS 后先跑
+   一次 `curl …/install.sh | sh -s -- --reset`，之后的连接/断开就成对了。
 
    断开唯一无法撤销的：如果你曾在 FutureOS 内部换过模型，它自己的 `defaultModel` 仍写着某个
    magpie 模型。provider 惰性化之后没有人能解析它，`--uninstall` 会把它清掉。

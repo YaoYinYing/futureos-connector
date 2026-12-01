@@ -138,15 +138,26 @@ one disconnect undoes both.
    Measured: 57 models before, 0 after, and a run afterwards produced no magpie
    usage at all.
 
-   For a factory-default install, also remove the entry and the key:
+   For a factory-default install, also remove the entry and the key — from a clone
+   *or* straight from the repository:
 
    ```sh
-   sh install.sh --uninstall      # or: .\install.ps1 -Uninstall
+   sh install.sh --uninstall                       # in a clone
+   curl -fsSL https://raw.githubusercontent.com/YaoYinYing/futureos-connector/main/install.sh | sh -s -- --uninstall
    ```
+
+   The `-s --` matters: without it `sh` reads `--uninstall` as its own option. Through
+   a pipe there is no script directory, so the installer downloads the newest
+   `tools/pin-slot.mjs` and runs that — it works even when the plugin is already gone.
 
    That deletes the provider, its key, and restores `models.json`, `settings.json`
    and `auth.json` exactly as the installer found them — deleted, if FutureOS had
    none.
+
+   A provider left connected by an older version of this connector has no recorded
+   state to go back to, so that one disconnect does nothing. Quit FutureOS and run
+   `curl …/install.sh | sh -s -- --reset` once; the next connect/disconnect is a
+   clean pair.
 
    One thing disconnect cannot undo: if you switched models *inside* FutureOS, its
    own `defaultModel` still names a magpie model. Nothing resolves it once the
