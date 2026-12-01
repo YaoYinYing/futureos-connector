@@ -189,4 +189,6 @@ esac
 say ""
 say "Done. Start FutureOS, then in magpie → Agents → the FutureOS row, pick a model."
 say "FutureOS reads defaultModel when a session starts: send the next message or open a new session."
-say "Undo: pick FutureOS's previous model in that row, or '$MAGPIE' $AGENT default."
+say "To undo: quit FutureOS, then run this script again with --uninstall."
+say "('$MAGPIE' $AGENT default only clears the model pointer: magpie's provider and its"
+say " model list stay in models.json, and FutureOS keeps offering them.)"

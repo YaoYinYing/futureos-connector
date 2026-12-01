@@ -608,5 +608,6 @@ say("");
 if (failed) process.exit(1);
 say("Done. In magpie → Agents → the FutureOS row, pick a model.");
 say("FutureOS reads defaultModel when a session starts: send the next message or open a new session.");
-say(`Undo: pick FutureOS's previous model in that row, or \`magpie ${AGENT_ID} default\`.`);
+say(`Undo: \`magpie ${AGENT_ID} default\` clears the model pointer, but FutureOS still lists and`);
+say(`falls back to magpie's models — for a real restore quit FutureOS and run install.sh --uninstall.`);
 say(`Re-sync after magpie gains models: node tools/pin-slot.mjs   (FutureOS quit)`);

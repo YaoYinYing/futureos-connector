@@ -143,9 +143,11 @@ magpie 目录变化时重跑一次脚本刷新列表即可；FutureOS 里别的�
    它会移除插件、本连接器的 provider 与 key，并把 `settings.json`、`models.json`、
    `auth.json` 恢复成安装前的原样——如果 FutureOS 本来没有这些文件，就删掉（即出厂状态）。
 
-   只跑 `magpie futureos default` 也能让 FutureOS 不再指向 magpie（它还原 `defaultModel`），
-   但它删不掉 provider：magpie 的断开只会还原「插件指定的那一个文件」里的键，而 provider
-   在 `models.json` 里。要完整还原请用 `--uninstall`。
+   **只跑 `magpie futureos default` 不够** —— 实测：它确实把 `defaultModel` 还原成 `""`，
+   而且即使 FutureOS 正在运行，这个值也不会被它改写；但之后再跑一次，请求仍然走了 magpie
+   （`"req":"group/levin-power"`），因为 provider 和它的 57 个模型还在 `models.json` 里，
+   FutureOS 会回退到其中一个 magpie 模型。magpie 的断开只能还原「插件指定的那一个文件」里的
+   键，provider 在另一个文件里。要完整还原请用 `--uninstall`。
 
 ## 手动安装
 
@@ -227,8 +229,9 @@ magpie 的 agent 插件跑在 magpie 自己进程内的 `moejs` 里——没有 
 - **FutureOS 自己的选择器里还能看到别的 provider。** 这个插件不隐藏也不删除其它 provider，
   它只是加了一个，并把默认模型指向它。
 - **在 magpie 里断开 ≠ 卸载。** magpie 的断开只还原它写过的键（包括 `defaultModel`），
-  而 provider 在 `models.json` 里，那是插件写不到的文件（一个插件只能指定一个文件）。
-  要彻底移除并还原文件，用 `install.sh --uninstall` 这一条命令。
+  这部分是可靠的（未观察到 FutureOS 侧改写它）。但它删不掉 `models.json` 里的 provider，
+  所以 FutureOS 仍会列出 magpie 的模型，并回退到其中一个（实测：`defaultModel` 为空时
+  `"req":"group/levin-power"`）。要彻底移除并还原文件，用 `install.sh --uninstall`。
 - **选择器里的模型是 magpie 目录的快照。** 已列出的模型在 FutureOS 内切换立即生效；
   magpie 之后新增的模型，需要重跑一次安装器（先退出 FutureOS）才会出现。
 - **一个 agent，一个 provider id。** 连接器占用 provider id `magpie`。如果你已经有一个

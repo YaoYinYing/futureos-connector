@@ -161,10 +161,12 @@ remembered key by key and put back on `magpie futureos default`.
    `settings.json`, `models.json` and `auth.json` back exactly as the installer
    found them — deleted, if FutureOS had none (a factory-default install).
 
-   `magpie futureos default` alone also works to stop FutureOS pointing at magpie
-   (it restores `defaultModel`), but it cannot remove the provider: magpie's
-   disconnect only puts back keys inside the one file a plugin names, and the
-   provider lives in `models.json`. Use `--uninstall` for the full restore.
+   **`magpie futureos default` alone is not enough** — measured: it does restore
+   `defaultModel` to `""` and the file stays restored even with FutureOS running,
+   but a run afterwards still went through magpie (`"req":"group/levin-power"`),
+   because the provider and its 57 models are still in `models.json` and FutureOS
+   falls back to a magpie model. magpie's disconnect only puts back keys inside the
+   one file a plugin names; the provider is in another file. Use `--uninstall`.
 
 ## If you must do it by hand
 
@@ -255,9 +257,12 @@ a config without the key meant anyway.
 - **FutureOS's own picker still offers everything else.** This plugin does not
   hide or remove other providers; it adds one and points the default model at it.
 - **Disconnecting in magpie is not the same as uninstalling.** magpie's disconnect
-  restores the keys it wrote — `defaultModel` among them — but the provider sits in
-  `models.json`, which a plugin cannot write (it names one file). `install.sh
-  --uninstall` is the one command that removes everything and restores the files.
+  restores the keys it wrote — `defaultModel` among them — and that part holds even
+  while FutureOS runs (no rewrite from its side was observed). What it cannot do is
+  remove the provider from `models.json`, so FutureOS keeps listing magpie's models
+  and falls back to one of them (`"req":"group/levin-power"` with `defaultModel`
+  empty, measured). `install.sh --uninstall` removes everything and restores the
+  files.
 - **The picker is a snapshot of magpie's catalogue.** Switching inside FutureOS
   works instantly for the models that are listed; a model magpie adds later needs
   one re-run of the installer (FutureOS quit) to appear.
