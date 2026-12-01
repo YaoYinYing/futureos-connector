@@ -173,41 +173,42 @@ async function fetchCatalogue() {
     const body = await res.json();
     const list = Array.isArray(body?.data) ? body.data : null;
     if (!list) return { error: `${url} did not return a model list` };
-    return { models: list.map(toProviderModel).filter((m) => m.id) };
+    return { models: list.map(toProviderModel).filter(Boolean) };
   } catch (err) {
     return { error: `${url}: ${err.message}` };
   }
 }
 
-// magpie's /v1/models -> provider models, grouped by the channel in each id.
+// magpie's /v1/models -> the model list of ONE provider.
 //
-// A magpie model id is "<channel>/<model>": the same model is offered through
-// several channels (an upstream key, a routing group, a tunnel), so 69 ids can
-// collapse to a handful of names. FutureOS shows the provider name on the
-// second line of its picker, so one FutureOS provider per channel is what makes
-// the channels tellable apart — the model name alone cannot, and a name with a
-// "·" or Chinese in it is refused ("provider model name is invalid or too long").
+// FutureOS keeps a provider's model list in models.json and reads it when its
+// Agent starts (measured: a rewrite on disk while the Agent runs is ignored until
+// it restarts), and it will not pass an undeclared id through to the gateway
+// (measured: it falls back to the provider's first model and the call fails). So
+// the catalogue has to be written down somewhere — that part is FutureOS's
+// design, not a choice of this connector.
+//
+// What is a choice: the connector keeps exactly ONE provider, `magpie`, and never
+// turns magpie's channels into providers of their own. Channels come and go, and
+// baking them into another app's configuration as structural state means every
+// change needs a migration. Instead each model's NAME carries its channel
+// ("west-lake-ts: Qwen"), which is derived data, refreshed by re-running this
+// script. The channel goes first because FutureOS truncates long names in its
+// picker ("DeepSeek V4.1 Flash 1…") and a suffix would be the part cut off.
 function channelOf(id) {
   const cut = id.indexOf("/");
   return cut > 0 ? id.slice(0, cut) : "";
 }
 
-// FutureOS's provider-id charset: lowercase letters, digits, '-', '_'.
-function slug(text) {
-  const s = String(text).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
-  return s || "misc";
-}
-
-function providerFor(channel) {
-  return channel ? `${PROVIDER}-${slug(channel)}` : PROVIDER;
-}
-
-// model names must be printable ASCII and reasonably short
+// model names must be printable ASCII: "·" and Chinese are refused with
+// "provider model name is invalid or too long" (measured on FutureOS 2.1.2)
 function cleanName(m, id) {
   const raw = String(m?.display_name || m?.magpie_label || id);
   const ascii = raw.replace(/[^\x20-\x7e]/g, " ").replace(/\s+/g, " ").trim();
   const name = ascii || id.slice(id.indexOf("/") + 1) || id;
-  return name.length > 60 ? name.slice(0, 60).trim() : name;
+  const channel = channelOf(id);
+  const full = channel ? `${channel}: ${name}` : name;
+  return full.length > 60 ? full.slice(0, 60).trim() : full;
 }
 
 // magpie's /v1/models -> one entry in FutureOS's provider. Prices are left out on
@@ -227,31 +228,19 @@ function toProviderModel(m) {
   };
 }
 
-// group the catalogue by channel, one FutureOS provider each
+// the connector's single provider, holding the whole catalogue
 function buildProviders(models) {
-  const groups = new Map();
-  for (const m of models) {
-    const ch = channelOf(m.id);
-    if (!groups.has(ch)) groups.set(ch, []);
-    groups.get(ch).push(m);
-  }
-  const out = new Map();
-  for (const [ch, list] of groups) {
-    const id = providerFor(ch);
-    const seen = new Map();
-    const models = list.map((m) => {
-      const n = seen.get(m.name) ?? 0;
-      seen.set(m.name, n + 1);
-      return n === 0 ? m : { ...m, name: `${m.name} (${n + 1})` };
-    });
-    out.set(id, {
-      name: ch ? `${PROVIDER} / ${ch}` : PROVIDER,
-      api: "openai-completions",
-      baseUrl: GATEWAY,
-      models,
-    });
-  }
-  return out;
+  return new Map([
+    [
+      PROVIDER,
+      {
+        name: PROVIDER,
+        api: "openai-completions",
+        baseUrl: GATEWAY,
+        models,
+      },
+    ],
+  ]);
 }
 
 // ---------------------------------------------------------------- --list
@@ -313,7 +302,8 @@ let syncWarning = null;
     const got = await fetchCatalogue();
     if (got.models) {
       wanted = buildProviders(got.models);
-      say(`→ magpie catalogue: ${got.models.length} models in ${wanted.size} channels from ${GATEWAY}/models`);
+      const chans = new Set(got.models.map((m) => channelOf(m.id)).filter(Boolean));
+      say(`→ magpie catalogue: ${got.models.length} models from ${chans.size} channels (${GATEWAY}/models)`);
     } else {
       syncWarning = got.error;
     }
@@ -351,7 +341,7 @@ let syncWarning = null;
       const holder = [...wanted.entries()].filter(([, p]) => p.models.some((m) => m.id === current.slice(cut + 1)));
       if (holder.length === 1) {
         next.defaultModel = `${holder[0][0]}/${current.slice(cut + 1)}`;
-        say(`→ settings.json: defaultModel moved to ${next.defaultModel} (its provider was split by channel)`);
+        say(`→ settings.json: defaultModel moved to ${next.defaultModel} (the connector keeps one provider now)`);
       } else if (syncWarning) {
         // nothing to compare against; leave the value alone
       } else {
